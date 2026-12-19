@@ -1,0 +1,7 @@
+.pio/
+dist/
+flasher/dist/
+flasher/build/
+flasher/*.spec
+flasher/firmware/*.zip
+__pycache__/
