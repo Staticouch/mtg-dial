@@ -1,0 +1,66 @@
+# Push a tag like v0.2.0 and GitHub builds the firmware and the Windows flasher,
+# then publishes both on a release. The flasher's "Check for updates" reads that release.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+jobs:
+  firmware:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install PlatformIO
+        run: pip install platformio
+      - name: Version from tag
+        if: startsWith(github.ref, 'refs/tags/')
+        run: echo "FW_VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
+      - name: Build firmware
+        run: pio run -e m5dial
+      - uses: actions/upload-artifact@v4
+        with:
+          name: firmware
+          path: dist/*
+
+  flasher:
+    needs: firmware
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v4
+        with:
+          name: firmware
+          path: flasher/firmware
+      - name: Build MTG Dial Flasher.exe
+        working-directory: flasher
+        run: |
+          pip install -r requirements.txt pyinstaller
+          pyinstaller --noconfirm --onefile --windowed --name "MTG Dial Flasher" --collect-all esptool --add-data "firmware;firmware" mtg_flasher.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: flasher
+          path: flasher/dist/*.exe
+
+  release:
+    needs: [firmware, flasher]
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: out
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            out/firmware/*
+            out/flasher/*.exe
