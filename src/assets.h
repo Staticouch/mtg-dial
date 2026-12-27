@@ -6,6 +6,7 @@
 //   0x01000  16 icon slots, 1 KB apart: 20x20 RGB565, big-endian, 0xF81F = transparent
 //   0x05000  background slots, 29 sectors apart: 240x240 RGB565, big-endian (sprite format)
 //   after 12 background slots: 16 more icon slots (16-31), same format as the first 16
+//   0x165000 the user's fonts (packs from flasher/fontpack.py): one slot, or three on the knob
 //   0x200000 startup animation (only if the partition reaches past it: Waveshare knob)
 //            built by the flasher: AnimHdr, frame offset table, then one JPEG per frame
 #pragma once
@@ -39,6 +40,7 @@ struct Header { uint32_t magic; uint16_t ver; uint16_t iconMask; uint16_t bgMask
 
 static const esp_partition_t* part = nullptr;
 static const uint8_t* map = nullptr;
+static uint32_t mapGen = 0;    // goes up whenever stored images may have moved or changed
 #if ESP_ARDUINO_VERSION_MAJOR >= 3
 static esp_partition_mmap_handle_t mapHandle;
 #else
@@ -65,6 +67,7 @@ static void unmapAll() {
 static void mapAll() {
   unmapAll();
   const void* p = nullptr;
+  mapGen++;
   if (part && esp_partition_mmap(part, 0, part->size, ESP_PARTITION_MMAP_DATA, &p, &mapHandle) == ESP_OK)
     map = (const uint8_t*)p;
 }
@@ -175,19 +178,22 @@ static const uint8_t* animFrame(const AnimHdr* h, int i, uint32_t& len) {
   return (const uint8_t*)h + off[i];
 }
 
-// Streams in like a background; sectors are erased as the data reaches them.
-static uint32_t animLen = 0;
-static bool beginAnim(uint32_t len) {
-  if (len < sizeof(AnimHdr) || len > animMax()) return false;
+// Animations and fonts stream in like a background; sectors are erased as the data reaches them.
+static uint32_t blobOff = 0, blobLen = 0;
+static bool beginBlob(uint32_t off, uint32_t len) {
   unmapAll();
-  animLen = len;
-  return esp_partition_erase_range(part, ANIM_OFF, 4096) == ESP_OK;   // old one is gone now
+  blobOff = off;
+  blobLen = len;
+  return esp_partition_erase_range(part, off, 4096) == ESP_OK;   // old one is gone now
 }
-static bool writeAnim(uint32_t at, const uint8_t* data, uint32_t n) {
-  if (at + n > animLen) return false;
+static bool writeBlob(uint32_t at, const uint8_t* data, uint32_t n) {
+  if (at + n > blobLen) return false;
   for (uint32_t sec = (at + 4095) & ~0xFFFu; sec < at + n; sec += 4096)
-    if (sec && esp_partition_erase_range(part, ANIM_OFF + sec, 4096) != ESP_OK) return false;
-  return esp_partition_write(part, ANIM_OFF + at, data, n) == ESP_OK;
+    if (sec && esp_partition_erase_range(part, blobOff + sec, 4096) != ESP_OK) return false;
+  return esp_partition_write(part, blobOff + at, data, n) == ESP_OK;
+}
+static bool beginAnim(uint32_t len) {
+  return len >= sizeof(AnimHdr) && len <= animMax() && beginBlob(ANIM_OFF, len);
 }
 static bool endAnim(bool complete) {
   if (!complete) esp_partition_erase_range(part, ANIM_OFF, 4096);
@@ -198,6 +204,38 @@ static bool removeAnim() {
   if (!animMax()) return false;
   unmapAll();
   bool good = esp_partition_erase_range(part, ANIM_OFF, 4096) == ESP_OK;
+  mapAll();
+  return good;
+}
+
+// ---------------------------------------------------------------- the user's fonts
+static const uint32_t FONT_OFF = ICON2_OFF + (NUM_ICONS - ICONS_LO) * ICON_SLOT;   // 0x165000
+static bool     bigStore()  { return animMax() > 0; }                       // the knob
+static uint32_t fontMax()   { return bigStore() ? 0x33000 : 0x1B000; }     // bytes per slot
+static int      fontSlots() {
+  if (!part || !hiIcons || part->size < FONT_OFF + fontMax()) return 0;
+  return bigStore() ? 3 : 1;
+}
+static uint32_t fontAt(int slot) { return FONT_OFF + slot * fontMax(); }
+
+// The font in a slot if it's complete and made for this screen, else nullptr.
+static const uint8_t* font(int slot, char* name = nullptr) {
+  if (!map || slot < 0 || slot >= fontSlots()) return nullptr;
+  const uint8_t* p = map + fontAt(slot);
+  return fontpack::check(p, fontMax(), HW_FONT_SCALE, name) ? p : nullptr;
+}
+static bool beginFont(int slot, uint32_t len) {
+  return slot >= 0 && slot < fontSlots() && len <= fontMax() && beginBlob(fontAt(slot), len);
+}
+static bool endFont(int slot, bool complete) {
+  if (!complete) esp_partition_erase_range(part, fontAt(slot), 4096);
+  mapAll();
+  return complete && font(slot) != nullptr;
+}
+static bool removeFont(int slot) {
+  if (slot < 0 || slot >= fontSlots()) return false;
+  unmapAll();
+  bool good = esp_partition_erase_range(part, fontAt(slot), 4096) == ESP_OK;
   mapAll();
   return good;
 }

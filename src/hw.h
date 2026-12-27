@@ -29,11 +29,13 @@
 #include <esp_timer.h>
 #include <esp_heap_caps.h>
 #include "ws_lcd_init.h"
+#include "fontpack.h"
 
 #define HW_BOARD_ID      "waveshare-knob"
 #define HW_HAS_BUTTON    0
 #define HW_KEEP_CANVAS   1      // canvas lives in PSRAM, never freed for Wi-Fi
 #define HW_HAS_ANIM      1
+#define HW_FONT_SCALE    15     // font packs are drawn at 1.5x here
 #define HW_HAS_BATTERY   1      // the battery level can be read
 #define HW_BTN_CLICK     "double-tap"
 #define HW_CLICK_SHORT   "2-tap"
@@ -477,7 +479,8 @@ struct ScaledCanvas {
   void applyFont() {
     const lgfx::IFont* f = font;
     float k = S;
-    if (f == &fonts::FreeSans9pt7b)            { f = &fonts::FreeSans12pt7b;     k = 1.0f; }
+    if (fontpack::mine(f))                     { k = 1.0f; }   // already made for this screen
+    else if (f == &fonts::FreeSans9pt7b)       { f = &fonts::FreeSans12pt7b;     k = 1.0f; }
     else if (f == &fonts::FreeSansBold9pt7b)   { f = &fonts::FreeSansBold12pt7b; k = 1.0f; }
     else if (f == &fonts::FreeSansBold12pt7b)  { f = &fonts::FreeSansBold18pt7b; k = 1.0f; }
     else if (f == &fonts::FreeSansBold18pt7b)  { f = &fonts::FreeSansBold24pt7b; k = 1.0f; }
@@ -523,11 +526,13 @@ static void update() { touchUpdate(); battUpdate(); }
 //                                  M5Stack Dial
 // =====================================================================================
 #include <M5Dial.h>
+#include "fontpack.h"
 
 #define HW_BOARD_ID      "m5dial"
 #define HW_HAS_BUTTON    1
 #define HW_KEEP_CANVAS   0      // no PSRAM: the canvas is freed during Wi-Fi updates
 #define HW_HAS_ANIM      0
+#define HW_FONT_SCALE    10
 #define HW_HAS_BATTERY   0
 #define HW_BTN_CLICK     "button"
 #define HW_CLICK_SHORT   "click"

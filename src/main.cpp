@@ -118,9 +118,10 @@ struct Settings {
   char    name[NAME_LEN + 1];
   uint32_t ctrMask;   // which counters get a page (all for now; decks will set this later)
   uint8_t  deck;      // reserved for deck profiles
-  uint8_t  reserved[15];
+  uint8_t  font;      // 0 classic, 1.. built-in, FONT_CUSTOM.. the user's own
+  uint8_t  reserved[14];
 };
-static Settings settings = {SETTINGS_VER, 40, MODE_SOLO, 0, 3, 1, 160, 2, 1, 0, 0, 0, "", 0xFFFFFFFFu, 0, {0}};
+static Settings settings = {SETTINGS_VER, 40, MODE_SOLO, 0, 3, 1, 160, 2, 1, 0, 0, 0, "", 0xFFFFFFFFu, 0, 0, {0}};
 
 struct SettingsV4 {   // previous layout, upgraded in loadAll()
   uint8_t ver, startLife, mode, seat, oppCount, sound, bright, idle, pod, partner, lifeView, turnLimit;
@@ -134,6 +135,50 @@ static bool usesRadio() { return settings.mode == MODE_POD || settings.mode == M
 static bool localOpps() { return settings.mode == MODE_SOLO || settings.mode == MODE_TABLE; }  // opponents live on this dial
 static const char* modeName() {
   switch (settings.mode) { case MODE_TABLE: return "Table"; case MODE_POD: return "Pod"; case MODE_WATCH: return "Watch"; default: return "Solo"; }
+}
+
+// ======================= Fonts =======================
+static const uint8_t FONT_CUSTOM = 64;   // settings.font: 64 + slot
+
+static const uint8_t* fontPackFor(uint8_t id, char* name = nullptr) {
+  if (id >= FONT_CUSTOM) return assets::font(id - FONT_CUSTOM, name);
+  if (id == 0 || id > fontpack::numBuiltin()) return nullptr;
+  const uint8_t* p = fontpack::builtinPack(id - 1);
+  return fontpack::check(p, 0xFFFFFFFFu, HW_FONT_SCALE, name) ? p : nullptr;
+}
+static bool fontExists(uint8_t id) { return id == 0 || fontPackFor(id); }
+static uint8_t nextFont(uint8_t id, int dir) {   // classic, the built-in ones, then the user's
+  const int nb = fontpack::numBuiltin(), n = 1 + nb + assets::fontSlots();
+  int i = id >= FONT_CUSTOM ? 1 + nb + id - FONT_CUSTOM : id;
+  for (int k = 0; k < n; k++) {
+    i = (i + dir + n) % n;
+    uint8_t c = (uint8_t)(i <= nb ? i : FONT_CUSTOM + i - nb - 1);
+    if (fontExists(c)) return c;
+  }
+  return 0;
+}
+static void fontName(uint8_t id, char* out) {   // out: 16 bytes
+  if (!fontPackFor(id, out)) strcpy(out, "Classic");
+}
+// Picks up a new choice, and stored fonts that moved after something was sent over USB.
+static void syncFont() {
+  static int cur = -1;
+  static uint32_t gen = 0;
+  if (cur == settings.font && gen == assets::mapGen) return;
+  cur = settings.font;
+  gen = assets::mapGen;
+  fontpack::use(fontPackFor(settings.font));
+}
+// The chosen typeface's version of one of the classic fonts.
+static const lgfx::IFont* styled(const lgfx::IFont* f, float& size) {
+  syncFont();
+  if (!fontpack::active()) return f;
+  if (f == &fonts::FreeSans9pt7b)      return fontpack::font(fontpack::SMALL);
+  if (f == &fonts::FreeSansBold9pt7b)  return fontpack::font(fontpack::SMALL_BOLD);
+  if (f == &fonts::FreeSansBold12pt7b) return fontpack::font(fontpack::MEDIUM);
+  if (f == &fonts::FreeSansBold18pt7b) return fontpack::font(fontpack::LARGE);
+  if (f == &fonts::Font7) { size *= 0.5f; return fontpack::font(fontpack::DIGITS); }   // made for size 2
+  return f;
 }
 
 // ======================= Counters =======================
@@ -260,7 +305,7 @@ static const int MAX_SEC_PAGES = 24;
 enum : uint8_t { SG_PLAYER, SG_GAME, SG_DISPLAY, SG_CONNECT, NUM_SG };
 static const char* SG_NAMES[NUM_SG] = {"Player", "Game", "Display", "Wi-Fi & Update"};
 enum SetItem : uint8_t { S_START, S_MODE, S_POD, S_SEAT, S_NAME, S_PARTNER, S_OPPS, S_VIEW, S_TURN,
-                         S_SOUND, S_BRIGHT, S_IDLE, S_BG, S_WIFI, S_UPDATE, S_COUNT };
+                         S_SOUND, S_BRIGHT, S_IDLE, S_BG, S_WIFI, S_UPDATE, S_FONT, S_COUNT };
 
 static int      pageIdx      = 0;      // page within the current section
 static int      secIdx       = SEC_DAMAGE;
@@ -1468,7 +1513,7 @@ static bool settingVisible(int item) {
 static const uint8_t SG_ITEMS[NUM_SG][6] = {
   {S_NAME, S_SEAT, S_PARTNER, 0xFF, 0xFF, 0xFF},
   {S_START, S_MODE, S_POD, S_OPPS, S_TURN, 0xFF},
-  {S_VIEW, S_BG, S_BRIGHT, S_SOUND, S_IDLE, 0xFF},
+  {S_VIEW, S_FONT, S_BG, S_BRIGHT, S_SOUND, S_IDLE},
   {S_WIFI, S_UPDATE, 0xFF, 0xFF, 0xFF, 0xFF},
 };
 
@@ -1569,6 +1614,7 @@ static void adjustSetting(int d) {
     case S_PARTNER: settings.partner = d > 0 ? 1 : 0; wantSend = true; break;
     case S_OPPS:    settings.oppCount = (uint8_t)constrain(settings.oppCount + d, 1, MAX_OPP); break;
     case S_VIEW:    settings.lifeView = d > 0 ? 1 : 0; break;
+    case S_FONT:    settings.font = nextFont(settings.font, s); break;
     case S_TURN:    settings.turnLimit = (uint8_t)constrain((int)settings.turnLimit + s, 0, 5); break;
     case S_SOUND:   settings.sound = d > 0 ? 1 : 0; break;
     case S_BRIGHT:
@@ -1713,29 +1759,35 @@ static const lgfx::IFont* smallerFont(const lgfx::IFont* f) {
   if (f == &fonts::FreeSansBold12pt7b) return &fonts::FreeSansBold9pt7b;
   return nullptr;
 }
-static int textRoom(int x, int y, const lgfx::IFont* f) {
+static int textRoom(int x, int y, const lgfx::IFont* f, float size) {
   const int r = 109;   // just inside the ring
-  int half = f == &fonts::FreeSansBold18pt7b ? 14 : f == &fonts::FreeSansBold12pt7b ? 10 : 7;
+  int half = f == &fonts::Font7 ? (int)(23 * size) : f == &fonts::FreeSansBold18pt7b ? 14
+           : f == &fonts::FreeSansBold12pt7b ? 10 : 7;
   int dy = abs(y - CY) + half;
   if (dy >= r) return 0;
   return 2 * ((int)sqrtf((float)(r * r - dy * dy)) - abs(x - CX));
 }
 template <class G>
-static void fitText(G& g, const char* s, int x, int y, const lgfx::IFont* f, float size = 1.0f, int maxW = 240) {
-  g.setFont(f);
+static void setStyled(G& g, const lgfx::IFont* f, float size) {
+  const lgfx::IFont* s = styled(f, size);
+  g.setFont(s);
   g.setTextSize(size);
-  if (f == &fonts::Font7) return;   // big digits: placed by hand
-  int w = g.textWidth(s), room = min(maxW, textRoom(x, y, f));
+}
+template <class G>
+static void fitText(G& g, const char* s, int x, int y, const lgfx::IFont* f, float size = 1.0f, int maxW = 240) {
+  setStyled(g, f, size);
+  if (f == &fonts::Font7 && !fontpack::active()) return;   // classic big digits: placed by hand
+  int w = g.textWidth(s), room = min(maxW, textRoom(x, y, f, size));
   while (w > room) {
     const lgfx::IFont* sm = smallerFont(f);
     if (!sm) {
-      if (room > 0) g.setTextSize(size * room / w);
+      if (room > 0) setStyled(g, f, size * room / w);
       return;
     }
     f = sm;
-    g.setFont(f);
+    setStyled(g, f, size);
     w = g.textWidth(s);
-    room = min(maxW, textRoom(x, y, f));
+    room = min(maxW, textRoom(x, y, f, size));
   }
 }
 
@@ -1744,8 +1796,7 @@ static void txt(const char* s, int x, int y, const lgfx::IFont* f, uint16_t c,
   if (datum == textdatum_t::middle_center) {
     fitText(canvas, s, x, y, f, size, maxW);
   } else {
-    canvas.setFont(f);
-    canvas.setTextSize(size);
+    setStyled(canvas, f, size);
   }
   canvas.setTextColor(c);
   canvas.setTextDatum(datum);
@@ -1899,8 +1950,7 @@ static void drawStatus() {
     addPill(CTRS[c].tag, v, CTRS[c].color, CTRS[c].icon);
   }
   if (!np) return;
-  canvas.setFont(&fonts::FreeSansBold9pt7b);
-  canvas.setTextSize(1.0f);
+  setStyled(canvas, &fonts::FreeSansBold9pt7b, 1.0f);
   const int gap = 4, padX = 6, maxW = settings.lifeView == 1 ? 124 : 150;
   int w[NUM_PCTR + 2], total = 0, shown = 0;
   for (int i = 0; i < np; i++) {
@@ -2262,7 +2312,7 @@ static void drawSettings() {
   txt(SG_NAMES[pageArg()], CX, 54, &fonts::FreeSans9pt7b, C_DIM);
   static const char* names[S_COUNT] = {"Start life", "Mode", "Pod code", "Your color", "Your name", "Partner",
                                        "Opponents", "Life view", "Turn timer", HW_SOUND_LABEL, "Brightness", "Auto sleep",
-                                       "Background", "Wi-Fi setup", "Update"};
+                                       "Background", "Wi-Fi setup", "Update", "Font"};
   txt(names[setItem], CX, 82, &fonts::FreeSansBold12pt7b, C_DIM);
   char v[20];
   uint16_t vc = C_TEXT;
@@ -2275,6 +2325,7 @@ static void drawSettings() {
     case S_PARTNER: snprintf(v, sizeof(v), "%s", settings.partner ? "On" : "Off"); break;
     case S_OPPS:    snprintf(v, sizeof(v), "%d", settings.oppCount); break;
     case S_VIEW:    snprintf(v, sizeof(v), "%s", settings.lifeView ? "Ring" : "Classic"); break;
+    case S_FONT:    fontName(settings.font, v); break;
     case S_TURN:
       if (TURN_LIMITS[settings.turnLimit]) snprintf(v, sizeof(v), "%d min", TURN_LIMITS[settings.turnLimit]);
       else snprintf(v, sizeof(v), "Count up");
@@ -2471,7 +2522,7 @@ static void drawTitleCard(PageRef r, bool picker) {
       break;
     case P_SETTINGS: {
       static const char* subs[NUM_SG] = {"Name, color, partner", "Life, mode, pod, timer",
-                                         "View, background, sleep", "Setup page, updates"};
+                                         "View, font, background", "Setup page, updates"};
       title = SG_NAMES[r.arg]; sub = subs[r.arg]; col = C_DIM;
       snprintf(sum, sizeof(sum), "%s - %s", modeName(),
                settings.name[0] ? settings.name : SEAT_NAMES[settings.seat]);
@@ -2626,6 +2677,15 @@ static String stateJson() {
   j += ",\"idle\":" + String(settings.idle) + ",\"bg\":" + String((int)(assets::bg(bgSel) ? bgSel : -1));
   j += ",\"bgs\":" + String((unsigned)assets::hdr.bgMask) + ",\"nbg\":" + String(assets::numBgs);
   j += ",\"icons\":" + String((unsigned long)assets::iconMaskAll());
+  j += ",\"font\":" + String(fontExists(settings.font) ? settings.font : 0) + ",\"fonts\":[";
+  uint8_t fid = 0;
+  do {                                     // every font you can pick: [id, name]
+    char fn[16];
+    fontName(fid, fn);
+    j += String(fid ? "," : "") + "[" + String(fid) + "," + jsonStr(fn) + "]";
+    fid = nextFont(fid, 1);
+  } while (fid);
+  j += "]";
   j += ",\"wssid\":" + jsonStr(prefs.getString("wssid", "")) + ",\"repo\":" + jsonStr(prefs.getString("repo", ""));
   j += ",\"upd\":" + String(setupForUpdate ? 1 : 0) + ",\"hist\":" + String(hist.count);
   j += "}";
@@ -2671,6 +2731,8 @@ static String applySettings(ArgFn get) {
   settings.oppCount  = (uint8_t)num("opps", 1, MAX_OPP, settings.oppCount);
   settings.turnLimit = (uint8_t)num("turn", 0, 5, settings.turnLimit);
   settings.lifeView  = (uint8_t)num("view", 0, 1, settings.lifeView);
+  int f = num("font", 0, 255, settings.font);
+  if (fontExists((uint8_t)f)) settings.font = (uint8_t)f;
   settings.bright    = (uint8_t)num("bright", 16, 255, settings.bright);
   settings.sound     = (uint8_t)num("sound", 0, 1, settings.sound);
   settings.idle      = (uint8_t)num("idle", 0, 3, settings.idle);
@@ -2899,7 +2961,14 @@ static void updFlush() {}
 #endif
 static void dtxt(const char* s, int y, const lgfx::IFont* f, uint16_t c) {
   auto& d = UPD_GFX;
+#if HW_KEEP_CANVAS
   fitText(d, s, CX, y, f);
+#else
+  d.setFont(f);                    // the Dial's screen can't be read back, which smooth fonts need
+  d.setTextSize(1.0f);
+  int w = d.textWidth(s), room = textRoom(CX, y, f, 1.0f);
+  if (w > room && room > 0) d.setTextSize((float)room / w);
+#endif
   d.setTextColor(c, C_BG);
   d.setTextDatum(textdatum_t::middle_center);
   d.drawString(s, CX, y);
@@ -3206,6 +3275,12 @@ static bool usbRead(uint8_t* dst, size_t n) {
   return Serial.readBytes(dst, n) == n;
 }
 
+static int fontMask() {   // which of the user's font slots are filled
+  int m = 0;
+  for (int i = 0; i < assets::fontSlots(); i++) if (assets::font(i)) m |= 1 << i;
+  return m;
+}
+
 static void usbCommand(char* line) {
   lastInput = lastActivity = millis();
   if (screenDimmed || sleepWarned) wakeScreen();
@@ -3230,10 +3305,12 @@ static void usbCommand(char* line) {
     Serial.print("OK ");
     Serial.println(historyJson());
   } else if (!strcmp(line, "IMGINFO")) {
-    Serial.printf("OK icons=%lu bgs=%u nbg=%d nicons=%d iconpx=%d anim=%lu animok=%d animpx=%d\n",
+    Serial.printf("OK icons=%lu bgs=%u nbg=%d nicons=%d iconpx=%d anim=%lu animok=%d animpx=%d "
+                  "fonts=%d nfonts=%d fontmax=%lu fontscale=%d\n",
                   (unsigned long)assets::iconMaskAll(), (unsigned)assets::hdr.bgMask, assets::numBgs,
                   assets::NUM_ICONS, assets::ICON_PX, (unsigned long)assets::animMax(),
-                  assets::anim() ? 1 : 0, HW_HAS_ANIM ? 360 : 0);
+                  assets::anim() ? 1 : 0, HW_HAS_ANIM ? 360 : 0,
+                  fontMask(), assets::fontSlots(), (unsigned long)assets::fontMax(), HW_FONT_SCALE);
   } else if (!strcmp(line, "DIAG")) {
     Serial.printf("OK bat=%lu usb=%d enc=%ld heap=%lu psram=%lu\n", (unsigned long)hw::batteryMv(),
                   hw::usbPower() ? 1 : 0, hw::encoder(), (unsigned long)ESP.getFreeHeap(),
@@ -3250,26 +3327,36 @@ static void usbCommand(char* line) {
     unsigned long len = 0;
     int got = sscanf(line + 4, "%c %d %lu", &kind, &slot, &len);
     bool isBg = kind == 'B';
-    if (got < 2 || (kind != 'I' && kind != 'B' && kind != 'A')) { Serial.println("ERR bad command"); return; }
+    if (got < 2 || (kind != 'I' && kind != 'B' && kind != 'A' && kind != 'F')) { Serial.println("ERR bad command"); return; }
     if (!assets::ok()) { Serial.println("ERR no image storage on this firmware"); return; }
-    if (kind == 'A') {                     // startup animation: one blob, any size that fits
-      if (!assets::animMax()) { Serial.println("ERR this device has no room for an animation"); return; }
-      if (line[0] == 'D') { Serial.println(assets::removeAnim() ? "OK" : "ERR erase failed"); return; }
-      if (got < 3 || !assets::beginAnim(len)) { Serial.println("ERR animation too big"); return; }
+    if (kind == 'A' || kind == 'F') {      // startup animation or a font: one blob, any size that fits
+      const bool isFont = kind == 'F';
+      if (isFont && !assets::fontSlots()) { Serial.println("ERR this device has no room for fonts"); return; }
+      if (!isFont && !assets::animMax()) { Serial.println("ERR this device has no room for an animation"); return; }
+      if (isFont) dirty = true;
+      if (line[0] == 'D') {
+        Serial.println((isFont ? assets::removeFont(slot) : assets::removeAnim()) ? "OK" : "ERR erase failed");
+        return;
+      }
+      if (got < 3 || !(isFont ? assets::beginFont(slot, len) : assets::beginAnim(len))) {
+        Serial.println(isFont ? "ERR font too big" : "ERR animation too big");
+        return;
+      }
+      auto finish = [&](bool good) { return isFont ? assets::endFont(slot, good) : assets::endAnim(good); };
       uint8_t* buf = (uint8_t*)malloc(USB_CHUNK);
-      if (!buf) { assets::endAnim(false); Serial.println("ERR out of memory"); return; }
+      if (!buf) { finish(false); Serial.println("ERR out of memory"); return; }
       Serial.println("READY");
       uint32_t at = 0;
       bool good = true;
       while (good && at < len) {
         size_t n = min((uint32_t)USB_CHUNK, (uint32_t)(len - at));
-        good = usbRead(buf, n) && assets::writeAnim(at, buf, n);
+        good = usbRead(buf, n) && assets::writeBlob(at, buf, n);
         at += n;
         if (good) Serial.println("K");
       }
       free(buf);
-      good = assets::endAnim(good);
-      Serial.println(good ? "OK" : "ERR animation didn't check out");
+      good = finish(good);
+      Serial.println(good ? "OK" : isFont ? "ERR font didn't check out" : "ERR animation didn't check out");
       return;
     }
     if (line[0] == 'D') { Serial.println(assets::remove(isBg, slot) ? "OK" : "ERR bad slot"); dirty = true; return; }

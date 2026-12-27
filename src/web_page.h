@@ -38,6 +38,7 @@ progress{width:100%;margin-top:8px;display:none}
 </fieldset>
 <fieldset><legend>Display &amp; power</legend>
 <label>Life view <select name="view"><option value="0">Classic</option><option value="1">Ring</option></select></label>
+<label>Font <select name="font"></select></label>
 <label>Life background <select name="bg"></select></label>
 <label>Brightness <input name="bright" type="range" min="16" max="255"></label>
 <label>Sound / haptics <input type="checkbox" name="sound"></label>
@@ -73,6 +74,7 @@ fetch('/api/state').then(r=>r.json()).then(s=>{
  let o='<option value="-1">None</option>';
  for(let i=0;i<s.nbg;i++)if(s.bgs&(1<<i))o+=`<option value="${i}">Background ${i+1}</option>`;
  f.bg.innerHTML=o;
+ for(const [id,name] of s.fonts)f.font.add(new Option(name,id));
  if(s.upd){const b=document.getElementById('updbox');b.style.borderColor='#f5c846';b.scrollIntoView();document.getElementById('wpass').focus();}
  document.getElementById('histinfo').textContent=s.hist?`${s.hist} saved game${s.hist>1?'s':''} (the Dial keeps the last 10).`:'No games saved yet.';
  document.getElementById('ver').textContent=`Firmware ${s.version} \u00b7 ${s.board} \u00b7 ${s.ap}`;
