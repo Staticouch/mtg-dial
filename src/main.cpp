@@ -1937,6 +1937,22 @@ static void drawStatus() {
   }
 }
 
+#if HW_HAS_BATTERY
+// Small battery beside the page title: filled to the charge, or a bolt on USB
+static void drawBattery(int x, int y) {
+  int p = hw::batteryPct();
+  uint16_t c = p < 0 ? C_GOOD : p <= 10 ? C_BAD : p <= 25 ? C_WARN : C_DIM;
+  canvas.drawRoundRect(x, y - 5, 18, 10, 2, c);
+  canvas.fillRect(x + 18, y - 2, 2, 4, c);
+  if (p < 0) {
+    canvas.fillTriangle(x + 10, y - 4, x + 5, y + 1, x + 9, y + 1, c);
+    canvas.fillTriangle(x + 8, y + 3, x + 13, y - 1, x + 9, y - 1, c);
+  } else {
+    canvas.fillRect(x + 2, y - 3, max(1, 14 * p / 100), 6, c);
+  }
+}
+#endif
+
 static void drawLife() {
   bool dead = isDead();
   uint16_t sc = dead ? C_DIM : SEAT_COLORS[settings.seat];
@@ -1950,6 +1966,9 @@ static void drawLife() {
     ring(sc);
   }
   txt("LIFE", CX, 34, &fonts::FreeSansBold9pt7b, C_DIM);
+#if HW_HAS_BATTERY
+  drawBattery(143, 33);
+#endif
   drawDelta(P_LIFE, 60, true);
   char b[24];
   snprintf(b, sizeof(b), "%d", game.life);
@@ -2278,9 +2297,14 @@ static void drawSettings() {
   char hint[32];
   snprintf(hint, sizeof(hint), "%s", setItem == S_NAME ? "turn: edit" : setItem == S_WIFI ? "turn: start" :
            setItem == S_UPDATE ? "turn: check" : "turn: change");
-#if !HW_HAS_BUTTON
-  if (setItem == S_UPDATE)   // the knob's supply voltage: shows whether the battery can be read
-    snprintf(hint, sizeof(hint), "turn: check   %.2fV", hw::batteryMv() / 1000.0f);
+#if HW_HAS_BATTERY
+  if (setItem == S_UPDATE) {
+    char bt[32];
+    int p = hw::batteryPct();
+    if (p < 0) snprintf(bt, sizeof(bt), "On USB  %.2fV", hw::batteryMv() / 1000.0f);
+    else       snprintf(bt, sizeof(bt), "Battery %d%%  %.2fV", p, hw::batteryMv() / 1000.0f);
+    txt(bt, CX, 150, &fonts::FreeSans9pt7b, C_DIM);
+  }
 #endif
   txt(hint, CX, 168, &fonts::FreeSans9pt7b, C_DIM);
   // little bar of this page's items, so you can see there's more to tap through
@@ -3530,7 +3554,10 @@ void loop() {
   if (now - lastPeriodic > 1000) {
     lastPeriodic = now;
     if (usesRadio() || sleepWarned || colorPicking || currentPage() == P_TURN) dirty = true;
-#if !HW_HAS_BUTTON
+#if HW_HAS_BATTERY
+    static int shownPct = -2;
+    int pct = hw::batteryPct();
+    if (pct != shownPct) { shownPct = pct; if (currentPage() == P_LIFE) dirty = true; }
     if (currentPage() == P_SETTINGS && setItem == S_UPDATE) dirty = true;   // live voltage
 #endif
   }

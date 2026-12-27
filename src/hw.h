@@ -34,6 +34,7 @@
 #define HW_HAS_BUTTON    0
 #define HW_KEEP_CANVAS   1      // canvas lives in PSRAM, never freed for Wi-Fi
 #define HW_HAS_ANIM      1
+#define HW_HAS_BATTERY   1      // the battery level can be read
 #define HW_BTN_CLICK     "double-tap"
 #define HW_CLICK_SHORT   "2-tap"
 #define HW_PICK_OPEN     "tap: open"
@@ -343,10 +344,39 @@ static bool btnClicked() { return btnClick; }
 static bool btnHeld()    { return false; }   // main.cpp turns a spare long-press into this
 
 // ---------------------------------------------------------------- power
-static uint32_t batteryMv() { return analogReadMilliVolts(PIN_BATT) * 2; }
-// The battery and its charger sit on the base board; this pin sees the supply line.
-// Above ~4.6 V it can only be USB.
-static bool usbPower() { return batteryMv() > 4600; }
+// The pin sees the supply line: the battery itself (4.2 V at most) when unplugged, and
+// about 4.5-4.6 V on USB. While plugged in the battery's own level can't be read.
+static const int USB_ON_MV = 4400, USB_OFF_MV = 4300;
+static int  battMv = 0;        // smoothed
+static bool onUsb = false;
+static uint32_t battAt = 0;
+
+static void battSample(bool first) {
+  int sum = 0;
+  for (int i = 0; i < 8; i++) sum += analogReadMilliVolts(PIN_BATT);
+  int mv = sum / 4;            // average of 8, times 2 for the divider
+  bool usb = first ? mv >= USB_ON_MV : onUsb ? mv > USB_OFF_MV : mv >= USB_ON_MV;
+  if (first || usb != onUsb) battMv = mv;   // plugged or unplugged: start over
+  else battMv += (mv - battMv) / 4;
+  onUsb = usb;
+}
+static void battUpdate() {
+  if (millis() - battAt < 1000) return;
+  battAt = millis();
+  battSample(false);
+}
+static uint32_t batteryMv() { return battMv; }
+static bool usbPower() { return onUsb; }
+// Rough charge from a typical LiPo curve, or -1 on USB.
+static int batteryPct() {
+  static const int16_t mv[]  = {3400, 3600, 3700, 3750, 3790, 3830, 3870, 3920, 3980, 4060, 4150};
+  static const int8_t  pct[] = {0,    5,    12,   22,   37,   50,   60,   70,   80,   90,   100};
+  if (onUsb) return -1;
+  if (battMv <= mv[0]) return 0;
+  for (int i = 1; i < 11; i++)
+    if (battMv < mv[i]) return pct[i - 1] + (battMv - mv[i - 1]) * (pct[i] - pct[i - 1]) / (mv[i] - mv[i - 1]);
+  return 100;
+}
 
 static void restart() { ESP.restart(); }
 
@@ -482,8 +512,9 @@ static void begin() {
   ta.name = "knob";
   if (esp_timer_create(&ta, &encTimer) == ESP_OK) esp_timer_start_periodic(encTimer, 2000);
   analogReadResolution(12);
+  battSample(true);
 }
-static void update() { touchUpdate(); }
+static void update() { touchUpdate(); battUpdate(); }
 
 }  // namespace hw
 
@@ -497,6 +528,7 @@ static void update() { touchUpdate(); }
 #define HW_HAS_BUTTON    1
 #define HW_KEEP_CANVAS   0      // no PSRAM: the canvas is freed during Wi-Fi updates
 #define HW_HAS_ANIM      0
+#define HW_HAS_BATTERY   0
 #define HW_BTN_CLICK     "button"
 #define HW_CLICK_SHORT   "click"
 #define HW_PICK_OPEN     "click: open"
