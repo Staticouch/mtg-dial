@@ -1,4 +1,5 @@
 """MTG Dial Flasher - a small window for installing MTG Dial firmware over USB."""
+import json
 import os
 import queue
 import threading
@@ -411,11 +412,10 @@ class CustomizeTab(ttk.Frame):
             ("turn", "Turn timer", self.TURNS),
             ("view", "Life view", ["Classic", "Ring"]),
             ("bright", "Brightness", "scale"),
-            ("sound", "Sound", "check"),
+            ("sound", "Sound (haptics on the knob)", "check"),
             ("idle", "Auto sleep", self.IDLES),
             ("bg", "Life background", ["None"]),
             ("wssid", "Home Wi-Fi name", "entry"),
-            ("wpass", "Wi-Fi password (blank = unchanged)", "password"),
             ("repo", "GitHub repo (owner/name)", "entry"),
         ]
         self.widgets = []
@@ -442,8 +442,12 @@ class CustomizeTab(ttk.Frame):
             self.widgets.append(w)
             if key == "bg":
                 self.bg_combo = w
+        ttk.Label(st, foreground="#777", wraplength=520,
+                  text="Your Wi-Fi password is never saved on the Dial. You type it on the Dial's Wi-Fi page "
+                       "each time you update over Wi-Fi.").grid(row=len(rows), column=0, columnspan=2, sticky="w",
+                                                                pady=(PAD / 2, 0))
         btns = ttk.Frame(st)
-        btns.grid(row=len(rows), column=0, columnspan=2, sticky="e", pady=(PAD, 0))
+        btns.grid(row=len(rows) + 1, column=0, columnspan=2, sticky="e", pady=(PAD, 0))
         b1 = ttk.Button(btns, text="Read from Dial", command=self.read_settings)
         b1.pack(side="left", padx=(0, PAD))
         b2 = ttk.Button(btns, text="Save to Dial", command=self.save_settings)
@@ -488,12 +492,12 @@ class CustomizeTab(ttk.Frame):
         icf = ttk.Frame(self.sub, padding=PAD)
         self.sub.add(icf, text="Icons")
         icf.columnconfigure(0, weight=1)
-        self.icon_tree = ttk.Treeview(icf, columns=("state",), height=14, selectmode="browse")
+        self.icon_tree = ttk.Treeview(icf, columns=("state",), height=16, selectmode="browse")
         self.icon_tree.heading("#0", text="Icon")
         self.icon_tree.heading("state", text="On the Dial")
         self.icon_tree.column("state", width=160)
-        for i, name in enumerate(core.ICON_SLOTS):
-            self.icon_tree.insert("", "end", iid=str(i), text=name, values=("built-in",))
+        self.icon_slots = list(enumerate(core.ICON_SLOTS))
+        self._fill_icon_tree()
         self.icon_tree.grid(row=0, column=0, rowspan=4, sticky="nsew")
         side = ttk.Frame(icf)
         side.grid(row=0, column=1, sticky="n", padx=(PAD, 0))
@@ -510,7 +514,83 @@ class CustomizeTab(ttk.Frame):
                                                                           pady=(PAD, 0))
         self.icon_tree.bind("<<TreeviewSelect>>", lambda _: self._clear_icon())
 
+        # Startup animation (Waveshare knob)
+        anf = ttk.Frame(self.sub, padding=PAD)
+        self.sub.add(anf, text="Startup")
+        anf.columnconfigure(1, weight=1)
+        self.anim_state = ttk.Label(anf, text="Connect to see the startup animation.")
+        self.anim_state.grid(row=0, column=0, columnspan=2, sticky="w")
+        b = ttk.Button(anf, text="Choose GIF or picture...", command=self.choose_anim)
+        b.grid(row=1, column=0, columnspan=2, sticky="w", pady=PAD)
+        self.anim_widgets = [b]
+        ttk.Label(anf, text="Zoom").grid(row=2, column=0, sticky="w")
+        self.anim_zoom = tk.DoubleVar(value=1.0)
+        ttk.Scale(anf, from_=1.0, to=2.5, variable=self.anim_zoom,
+                  command=lambda _: self._schedule_anim_redo()).grid(row=2, column=1, sticky="ew", padx=PAD)
+        self.anim_preview = tk.Canvas(anf, width=240, height=240, background="#222", highlightthickness=0)
+        self.anim_preview.grid(row=3, column=0, columnspan=2, pady=PAD)
+        self.anim_info = ttk.Label(anf, text="")
+        self.anim_info.grid(row=4, column=0, columnspan=2)
+        ab = ttk.Frame(anf)
+        ab.grid(row=5, column=0, columnspan=2, pady=(PAD / 2, 0))
+        for text, cmd in (("Send to device", self.send_anim), ("Remove (use built-in)", self.remove_anim)):
+            w = ttk.Button(ab, text=text, command=cmd)
+            w.pack(side="left", padx=PAD / 2)
+            self.anim_widgets.append(w)
+        self.anim_bar = ttk.Progressbar(anf, maximum=100)
+        self.anim_bar.grid(row=6, column=0, columnspan=2, sticky="ew", pady=(PAD, 0))
+        ttk.Label(anf, foreground="#777", wraplength=520,
+                  text="Plays when the device turns on; a tap or a turn skips it. The middle square is used and "
+                       "the round screen cuts off the corners. Clips are trimmed to 8 seconds. Have a video? "
+                       "Convert it to a GIF first.").grid(row=7, column=0, columnspan=2, sticky="w")
+        self.anim_src = None
+        self.anim_blob = None
+        self.anim_frames = []
+        self.anim_tk = []
+        self.anim_job = None
+        self.anim_redo_job = None
+        self.anim_ms = 100
+
+        # History
+        hf = ttk.Frame(self.sub, padding=PAD)
+        self.sub.add(hf, text="History")
+        hf.columnconfigure(0, weight=1)
+        hf.rowconfigure(1, weight=1)
+        self.hist_label = ttk.Label(hf, text="Click Read history to load the Dial's saved games.")
+        self.hist_label.grid(row=0, column=0, sticky="w")
+        cols = ("game", "result", "winner", "rounds", "minutes", "players", "life")
+        self.hist_tree = ttk.Treeview(hf, columns=cols, show="headings", height=12)
+        for c, t, w in (("game", "Game", 50), ("result", "Result", 70), ("winner", "Winner", 90),
+                        ("rounds", "Rounds", 60), ("minutes", "Min", 50), ("players", "Players", 60),
+                        ("life", "Your life", 80)):
+            self.hist_tree.heading(c, text=t)
+            self.hist_tree.column(c, width=w, anchor="center")
+        self.hist_tree.grid(row=1, column=0, sticky="nsew", pady=PAD / 2)
+        self.keep_log = tk.BooleanVar(value=True)
+        ttk.Checkbutton(hf, variable=self.keep_log,
+                        text="Keep a running log on this PC (adds new games each time you read)").grid(
+            row=2, column=0, sticky="w")
+        hb = ttk.Frame(hf)
+        hb.grid(row=3, column=0, sticky="e", pady=(PAD / 2, 0))
+        for text, cmd in (("Read history", self.read_history), ("Export CSV", lambda: self.export_history("csv")),
+                          ("Export JSON", lambda: self.export_history("json")),
+                          ("Open log folder", self.open_log_folder)):
+            w = ttk.Button(hb, text=text, command=cmd)
+            w.pack(side="left", padx=(PAD / 2, 0))
+            if text != "Open log folder":
+                self.widgets.append(w)
+        self.hist_raw = None
+        self.hist_rows = []
+
+    def _fill_icon_tree(self):
+        self.icon_tree.delete(*self.icon_tree.get_children())
+        for slot, name in self.icon_slots:
+            self.icon_tree.insert("", "end", iid=str(slot), text=name, values=("built-in",))
+
     def _set_enabled(self, on):
+        anim_ok = on and self.info.get("anim", 0) > 0
+        for w in getattr(self, "anim_widgets", []):
+            w.configure(state="normal" if anim_ok else "disabled")
         for w in self.widgets:
             try:
                 w.configure(state=("readonly" if isinstance(w, ttk.Combobox) else "normal") if on else "disabled")
@@ -560,16 +640,20 @@ class CustomizeTab(ttk.Frame):
         def _open():
             link = core.DialLink(port)
             try:
-                return link, link.get(), link.imginfo()
+                return link, link.get(), link.imginfo(), link.iconlist()
             except Exception:
                 link.close()
                 raise
 
         def done(res):
-            self.link, self.state, self.info = res
+            self.link, self.state, self.info, self.icon_slots = res
+            self._fill_icon_tree()
             self.connect_btn.configure(text="Disconnect")
             label = core.BOARDS.get(self.link.board, {}).get("label", self.link.board)
             self.status.set("Connected to %s, firmware %s." % (label, self.link.version))
+            if self.link.board in core.BOARDS and self.link.board != self.app.board():   # match the Device box
+                self.app.board_box.current(list(core.BOARDS).index(self.link.board))
+                self.app._on_board()
             self._set_enabled(True)
             self._show_state()
         self.run("Connecting...", _open, done)
@@ -580,6 +664,7 @@ class CustomizeTab(ttk.Frame):
             self.link = None
         self.connect_btn.configure(text="Connect")
         self._set_enabled(False)
+        self._show_anim_state()
         self.status.set("Disconnected.")
 
     # ---------------------------------------------------------------- settings
@@ -606,7 +691,6 @@ class CustomizeTab(ttk.Frame):
         bg = int(s.get("bg", -1))
         v["bg"].set("Background %d" % (bg + 1) if bg >= 0 else "None")
         v["wssid"].set(s.get("wssid", ""))
-        v["wpass"].set("")
         v["repo"].set(s.get("repo", ""))
         # image slots
         n, mask = self.info.get("nbg", 0), self.info.get("bgs", 0)
@@ -615,9 +699,11 @@ class CustomizeTab(ttk.Frame):
         if n and self.bg_slot.current() < 0:
             free = next((i for i in range(n) if not mask & (1 << i)), 0)
             self.bg_slot.current(free)
+        self._show_anim_state()
         imask = self.info.get("icons", 0)
-        for i in range(len(core.ICON_SLOTS)):
-            self.icon_tree.set(str(i), "state", "custom" if imask & (1 << i) else "built-in")
+        for slot, _ in self.icon_slots:
+            if self.icon_tree.exists(str(slot)):
+                self.icon_tree.set(str(slot), "state", "custom" if imask & (1 << slot) else "built-in")
 
     def read_settings(self):
         def fn():
@@ -648,8 +734,6 @@ class CustomizeTab(ttk.Frame):
             "wssid": v["wssid"].get(),
             "repo": v["repo"].get().strip(),
         }
-        if v["wpass"].get():
-            out["wpass"] = v["wpass"].get()
         return out
 
     def save_settings(self):
@@ -664,6 +748,56 @@ class CustomizeTab(ttk.Frame):
             self._show_state()
             self.status.set("Saved to the Dial.")
         self.run("Saving...", fn, done)
+
+    # ---------------------------------------------------------------- history
+    def read_history(self):
+        def fn():
+            return self.link.history()
+
+        def done(h):
+            self.hist_raw = h
+            rows = core.history_rows(h)
+            note = ""
+            if self.keep_log.get():
+                log, added = core.merge_history_log(h)
+                rows = log
+                note = "  %d new game%s added to the log (%d total)." % (added, "" if added == 1 else "s", len(log))
+            self.hist_rows = rows
+            self.hist_tree.delete(*self.hist_tree.get_children())
+            for r in reversed(rows):
+                self.hist_tree.insert("", "end", values=(r.get("game"), r.get("result"), r.get("winner") or "-",
+                                                         r.get("rounds"), r.get("minutes"), r.get("players"),
+                                                         "%s > %s" % (r.get("start_life"), r.get("final_life"))))
+            self.hist_label.configure(text="Wins %s of %s on this Dial.%s" % (h.get("wins"), h.get("games"), note))
+            self.status.set("Read %d game%s from the Dial." % (len(h.get("recs", [])),
+                                                               "" if len(h.get("recs", [])) == 1 else "s"))
+        self.run("Reading history...", fn, done)
+
+    def export_history(self, kind):
+        if not self.hist_rows:
+            messagebox.showinfo(core.APP_NAME, "Click Read history first.")
+            return
+        path = filedialog.asksaveasfilename(
+            title="Export game history", defaultextension="." + kind,
+            initialfile="mtg-dial-history." + kind,
+            filetypes=[("CSV (Excel, Google Sheets)", "*.csv")] if kind == "csv" else [("JSON", "*.json")])
+        if not path:
+            return
+        try:
+            if kind == "csv":
+                core.write_history_csv(self.hist_rows, path)
+            else:
+                with open(path, "w") as f:
+                    json.dump(self.hist_rows, f, indent=1)
+        except OSError as e:
+            messagebox.showerror(core.APP_NAME, "Couldn't save the file (%s)." % e)
+            return
+        self.status.set("Saved %d games to %s" % (len(self.hist_rows), os.path.basename(path)))
+
+    def open_log_folder(self):
+        d = os.path.join(core.data_dir(), "history")
+        os.makedirs(d, exist_ok=True)
+        webbrowser.open(d)
 
     # ---------------------------------------------------------------- backgrounds
     def choose_bg(self):
@@ -753,7 +887,95 @@ class CustomizeTab(ttk.Frame):
             self.status.set("Background %d is now on the Life page." % (slot + 1))
         self.run("Saving...", fn, done)
 
+    # ---------------------------------------------------------------- startup animation
+    def _show_anim_state(self):
+        room = self.info.get("anim", 0)
+        if not self.link:
+            text = "Connect to see the startup animation."
+        elif room <= 0:
+            text = "This device has no room for a custom startup animation (Waveshare knob only)."
+        elif self.info.get("animok"):
+            text = "A custom animation is on the device. Up to %.1f MB." % (room / 1e6)
+        else:
+            text = "Using the built-in startup. You can send a GIF or picture (up to %.1f MB)." % (room / 1e6)
+        self.anim_state.configure(text=text)
+
+    def choose_anim(self):
+        path = filedialog.askopenfilename(title="Choose a GIF or picture", filetypes=[
+            ("GIFs and pictures", "*.gif *.webp *.png *.jpg *.jpeg *.bmp"), ("All files", "*.*")])
+        if path:
+            self.anim_src = path
+            self._redo_anim()
+
+    def _schedule_anim_redo(self):
+        if self.anim_redo_job:
+            self.after_cancel(self.anim_redo_job)
+        self.anim_redo_job = self.after(300, self._redo_anim)
+
+    def _redo_anim(self):
+        self.anim_redo_job = None
+        if not self.anim_src:
+            return
+        try:
+            self.anim_blob, frames, info = core.make_animation(self.anim_src, self.info.get("anim", 0),
+                                                               self.anim_zoom.get())
+        except Exception as e:
+            messagebox.showerror(core.APP_NAME, "Couldn't use that file (%s)." % e)
+            self.anim_src = self.anim_blob = None
+            return
+        from PIL import Image, ImageTk
+        self.anim_tk = [ImageTk.PhotoImage(f.resize((240, 240), Image.LANCZOS)) for f in frames]
+        self.anim_ms = max(30, info["frame_ms"]) if info["frames"] > 1 else 0
+        self.anim_info.configure(text="%d frame%s, %.1f s, %d KB (quality %d)" % (
+            info["frames"], "" if info["frames"] == 1 else "s", info["seconds"], info["bytes"] // 1024,
+            info["quality"]))
+        if self.anim_job:
+            self.after_cancel(self.anim_job)
+            self.anim_job = None
+        self._anim_tick(0)
+
+    def _anim_tick(self, i):
+        if not self.anim_tk:
+            return
+        self.anim_preview.delete("all")
+        self.anim_preview.create_image(0, 0, anchor="nw", image=self.anim_tk[i % len(self.anim_tk)])
+        if self.anim_ms and len(self.anim_tk) > 1:
+            wait = self.anim_ms if (i + 1) % len(self.anim_tk) else 1200   # pause before it loops
+            self.anim_job = self.after(wait, lambda: self._anim_tick(i + 1))
+
+    def send_anim(self):
+        if not self.anim_blob:
+            messagebox.showinfo(core.APP_NAME, "Choose a GIF or picture first.")
+            return
+        data = self.anim_blob
+        self.anim_bar["value"] = 0
+
+        def fn():
+            self.link.put("A", 0, data,
+                          progress=lambda p: self.app.q.put(("call", lambda: self.anim_bar.configure(value=p))))
+            return self.link.imginfo()
+
+        def done(info):
+            self.info = info
+            self._show_state()
+            self.status.set("Startup animation saved. It plays the next time the device turns on.")
+        self.run("Sending animation (%d KB)..." % (len(data) // 1024), fn, done)
+
+    def remove_anim(self):
+        def fn():
+            self.link.delete("A", 0)
+            return self.link.imginfo()
+
+        def done(info):
+            self.info = info
+            self._show_state()
+            self.status.set("Back to the built-in startup.")
+        self.run("Removing...", fn, done)
+
     # ---------------------------------------------------------------- icons
+    def _slot_name(self, slot):
+        return dict(self.icon_slots).get(slot, "Icon %d" % slot)
+
     def _icon_slot(self):
         sel = self.icon_tree.selection()
         return int(sel[0]) if sel else -1
@@ -796,7 +1018,7 @@ class CustomizeTab(ttk.Frame):
         def done(info):
             self.info = info
             self._show_state()
-            self.status.set("%s icon saved." % core.ICON_SLOTS[slot])
+            self.status.set("%s icon saved." % self._slot_name(slot))
         self.run("Sending icon...", fn, done)
 
     def remove_icon(self):
@@ -811,7 +1033,7 @@ class CustomizeTab(ttk.Frame):
         def done(info):
             self.info = info
             self._show_state()
-            self.status.set("%s is back to the built-in icon." % core.ICON_SLOTS[slot])
+            self.status.set("%s is back to the built-in icon." % self._slot_name(slot))
         self.run("Removing...", fn, done)
 
 

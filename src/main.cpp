@@ -15,7 +15,7 @@
 //   Hold left/right    on the Life page: -10 / +10, repeating while held
 
 #include <Arduino.h>
-#include <M5Dial.h>
+#include "hw.h"             // M5Stack Dial or Waveshare knob: screen, knob, touch, power
 #include <WiFi.h>
 #include <esp_now.h>
 #include <esp_wifi.h>
@@ -28,6 +28,7 @@
 #include <HTTPUpdate.h>
 #include <WiFiClientSecure.h>
 #include <driver/gpio.h>
+#include <esp_sleep.h>
 #include <functional>
 #include "web_page.h"
 #include "assets.h"
@@ -36,12 +37,12 @@
 #define FW_VERSION "dev"
 #endif
 #ifndef FW_BOARD
-#define FW_BOARD "m5dial"
+#define FW_BOARD HW_BOARD_ID
 #endif
 
 // ======================= Tunables =======================
-static const int      ENC_DIV          = 4;    // encoder counts per click (1 if one click moves 4)
-static const int      ENC_DIR          = 1;    // -1 if clockwise counts down
+static const int      ENC_DIV          = hw::ENC_DIV;   // encoder counts per click
+static const int      ENC_DIR          = hw::ENC_DIR;   // -1 if clockwise counts down
 static const uint8_t  ESPNOW_CHANNEL   = 1;
 static const uint32_t BROADCAST_MS     = 1000;
 static const uint32_t SEND_THROTTLE_MS = 120;
@@ -75,7 +76,6 @@ static const uint8_t  TURN_LIMITS[6]   = {0, 1, 2, 3, 5, 10};  // minutes, 0 = c
 static const uint32_t DIM_MS           = 2UL * 60UL * 1000UL;
 static const uint32_t SLEEP_WARN_MS    = 60UL * 1000UL;
 static const uint8_t  DIM_PERCENT      = 15;
-static const int      HOLD_PIN         = 46;
 
 // ======================= Colors =======================
 static constexpr uint16_t rgb(uint8_t r, uint8_t g, uint8_t b) {
@@ -101,7 +101,7 @@ static const char* SEAT_NAMES[NUM_SEATS] = {"Red", "Blue", "Green", "Yellow", "P
 
 // ======================= Settings =======================
 enum : uint8_t { MODE_SOLO = 0, MODE_TABLE = 1, MODE_POD = 2, MODE_WATCH = 3 };
-static const uint8_t SETTINGS_VER = 4;
+static const uint8_t SETTINGS_VER = 5;   // 5: counter mask + room for decks
 struct Settings {
   uint8_t ver;
   uint8_t startLife;
@@ -116,8 +116,16 @@ struct Settings {
   uint8_t lifeView;   // 0 classic, 1 ring
   uint8_t turnLimit;  // index into TURN_LIMITS
   char    name[NAME_LEN + 1];
+  uint32_t ctrMask;   // which counters get a page (all for now; decks will set this later)
+  uint8_t  deck;      // reserved for deck profiles
+  uint8_t  reserved[15];
 };
-static Settings settings = {SETTINGS_VER, 40, MODE_SOLO, 0, 3, 1, 160, 2, 1, 0, 0, 0, ""};
+static Settings settings = {SETTINGS_VER, 40, MODE_SOLO, 0, 3, 1, 160, 2, 1, 0, 0, 0, "", 0xFFFFFFFFu, 0, {0}};
+
+struct SettingsV4 {   // previous layout, upgraded in loadAll()
+  uint8_t ver, startLife, mode, seat, oppCount, sound, bright, idle, pod, partner, lifeView, turnLimit;
+  char    name[NAME_LEN + 1];
+};
 
 static bool isPod()     { return settings.mode == MODE_POD; }
 static bool isWatch()   { return settings.mode == MODE_WATCH; }
@@ -129,20 +137,49 @@ static const char* modeName() {
 }
 
 // ======================= Counters =======================
+// One table drives the Counters pages, the Life-page pills and the custom-icon slots.
+// To add a counter: add it to the enum AND the table (same place), give it an unused icon slot.
 enum : uint8_t {
-  CT_ENERGY, CT_EXP, CT_TREASURE, CT_FOOD, CT_GOLD, CT_STORM, CT_RAD, CT_BLESS, NUM_PCTR,  // yours
-  CT_MONARCH = NUM_PCTR, CT_INIT, CT_DAYNIGHT, NUM_CTR                         // shared by the table
+  CT_ENERGY, CT_EXP, CT_TREASURE, CT_FOOD, CT_GOLD, CT_CLUE, CT_BLOOD, CT_MAP, CT_POWERSTONE,
+  CT_TICKET, CT_SPEED, CT_RING, CT_STORM, CT_RAD, CT_TAX, CT_BLESS, NUM_PCTR
 };
-static const char* CTR_NAMES[NUM_CTR] = {"Energy", "Experience", "Treasure", "Food", "Gold", "Storm",
-                                         "Radiation", "City's Blessing", "Monarch", "Initiative", "Day / Night"};
-static const uint16_t CTR_COLORS[NUM_CTR] = {
-  rgb(250, 180, 40), rgb(170, 110, 240), rgb(245, 200, 70), rgb(120, 200, 90), rgb(255, 215, 0), rgb(80, 160, 250),
-  rgb(150, 230, 60), rgb(245, 200, 70), rgb(245, 200, 70), rgb(250, 140, 60), rgb(120, 170, 255)
+enum : uint8_t { CF_TURN = 1, CF_FLAG = 2, CF_TAX = 4 };   // resets each turn / yes-no / commander tax
+struct CtrDef {
+  const char* name;
+  const char* tag;    // short label on the Life page
+  uint16_t    color;
+  int16_t     max;
+  uint8_t     flags;
+  int8_t      icon;   // custom icon slot (see assets.h)
 };
+static const CtrDef CTRS[NUM_PCTR] = {
+  {"Energy",          "E",  rgb(250, 180, 40),  999, 0,       5},
+  {"Experience",      "XP", rgb(170, 110, 240), 999, 0,       6},
+  {"Treasure",        "T",  rgb(245, 200, 70),  999, 0,       7},
+  {"Food",            "F",  rgb(120, 200, 90),  999, 0,       8},
+  {"Gold",            "G",  rgb(255, 215, 0),   999, 0,       9},
+  {"Clue",            "CL", rgb(100, 190, 230), 999, 0,       16},
+  {"Blood",           "BL", rgb(210, 50, 60),   999, 0,       17},
+  {"Map",             "MP", rgb(210, 170, 110), 999, 0,       18},
+  {"Powerstone",      "PW", rgb(150, 160, 210), 999, 0,       19},
+  {"Ticket",          "TK", rgb(240, 110, 170), 999, 0,       20},
+  {"Speed",           "SP", rgb(255, 90, 60),   4,   0,       21},
+  {"Ring tempts you", "RG", rgb(230, 190, 80),  4,   0,       22},
+  {"Storm",           "S",  rgb(80, 160, 250),  999, CF_TURN, 10},
+  {"Radiation",       "R",  rgb(150, 230, 60),  999, 0,       11},
+  {"Commander tax",   "TX", rgb(200, 200, 200), 99,  CF_TAX,  23},
+  {"City's Blessing", "",   rgb(245, 200, 70),  1,   CF_FLAG, 4},
+};
+static int ctrMax(int c) { return CTRS[c].max; }
+
+// Shared by the table (own page in the Table section)
+enum : uint8_t { SH_MONARCH, SH_INIT, SH_DAYNIGHT, NUM_SHARED };
+static const char* SHARED_NAMES[NUM_SHARED] = {"Monarch", "Initiative", "Day / Night"};
+static const uint16_t SHARED_COLORS[NUM_SHARED] = {rgb(245, 200, 70), rgb(250, 140, 60), rgb(120, 170, 255)};
 
 // ======================= Game state =======================
 static const uint8_t PID_NONE = 0xFF;  // pid: 0 = this dial, 1..5 = opponent slot + 1
-static const uint8_t GAME_VER = 5;   // 5: added Gold
+static const uint8_t GAME_VER = 6;   // 6: full counter list
 struct Game {
   uint8_t  ver;
   uint32_t gameId;
@@ -214,20 +251,29 @@ struct HistStore {
 static HistStore hist;
 
 // ======================= UI state =======================
-enum Page : uint8_t { P_LIFE, P_CMD, P_ATTACK, P_POISON, P_COUNTERS, P_TURN, P_TABLE, P_HISTORY, P_SETTINGS };
-static const int MAX_PAGES = 9;
+enum Page : uint8_t { P_LIFE, P_CMD, P_ATTACK, P_POISON, P_COUNTER, P_SHARED, P_TURN, P_TABLE, P_HISTORY, P_SETTINGS };
+// Sections: click + turn picks one; swipe moves between its pages (and wraps around).
+enum Section : uint8_t { SEC_DAMAGE, SEC_COUNTERS, SEC_TABLE, SEC_GAME, SEC_SETTINGS, NUM_SEC };
+static const char* SEC_NAMES[NUM_SEC] = {"Damage", "Counters", "Table", "Game", "Settings"};
+struct PageRef { Page pg; uint8_t arg; };   // arg: counter index (P_COUNTER) or settings group (P_SETTINGS)
+static const int MAX_SEC_PAGES = 24;
+enum : uint8_t { SG_PLAYER, SG_GAME, SG_DISPLAY, SG_CONNECT, NUM_SG };
+static const char* SG_NAMES[NUM_SG] = {"Player", "Game", "Display", "Wi-Fi & Update"};
 enum SetItem : uint8_t { S_START, S_MODE, S_POD, S_SEAT, S_NAME, S_PARTNER, S_OPPS, S_VIEW, S_TURN,
                          S_SOUND, S_BRIGHT, S_IDLE, S_BG, S_WIFI, S_UPDATE, S_COUNT };
 
-static int      pageIdx      = 0;
+static int      pageIdx      = 0;      // page within the current section
+static int      secIdx       = SEC_DAMAGE;
+static int      secPage[NUM_SEC] = {0};  // last page used in each section
+static int      sharedSel    = 0;      // Monarch / Initiative / Day-Night on the shared page
 enum : uint8_t { NET_NONE, NET_SETUP, NET_UPDATE };
 static uint8_t  netRequest = NET_NONE;
 static uint8_t  netMode    = NET_NONE;
+static bool     setupForUpdate = false;   // Wi-Fi page opened by Settings > Update
 static int8_t   bgSel      = -1;      // Life-page background slot, -1 = none
 static int      cmdIdx       = 0;
 static uint8_t  cmdK         = 0;      // which of that opponent's commanders
 static int      setItem      = S_START;
-static int      ctrSel       = 0;
 static int      histSel      = 0;
 static bool     dirty        = true;
 static long     lastDet      = 0;
@@ -294,7 +340,7 @@ static bool     screenDimmed = false;
 static bool     sleepWarned  = false;
 static bool     usbPowered   = false;
 
-static M5Canvas    canvas;   // parent set at push time: M5Dial is not constructed yet during static init
+static hw::Canvas  canvas;   // 240x240 layout; 360x360 pixels on the Waveshare knob
 static Preferences prefs;
 
 // ======================= Undo =======================
@@ -585,7 +631,7 @@ static void showToast(const char* text, uint16_t color) {
   dirty = true;
 }
 
-static void beep(int freq, int ms) { if (settings.sound) M5Dial.Speaker.tone(freq, ms); }
+static void beep(int freq, int ms) { if (settings.sound) hw::tone(freq, ms); }
 
 static void logLife() {
   if (game.logN >= LIFE_LOG_MAX) {  // full: keep every other point
@@ -596,47 +642,83 @@ static void logLife() {
 }
 
 // ======================= Pages =======================
-static int buildPages(Page* out) {
+static int buildSection(int sec, PageRef* out) {
   int n = 0;
-  if (!isWatch()) {
-    out[n++] = P_LIFE;
-    out[n++] = P_CMD;
-    if (isPod() || isTable()) out[n++] = P_ATTACK;
-    out[n++] = P_POISON;
-    out[n++] = P_COUNTERS;
+  switch (sec) {
+    case SEC_DAMAGE:
+      if (isWatch()) break;
+      out[n++] = {P_LIFE, 0};
+      out[n++] = {P_CMD, 0};
+      out[n++] = {P_POISON, 0};
+      if (isPod() || isTable()) out[n++] = {P_ATTACK, 0};
+      break;
+    case SEC_COUNTERS:
+      if (isWatch()) break;
+      for (int c = 0; c < NUM_PCTR && n < MAX_SEC_PAGES; c++)
+        if (settings.ctrMask & (1UL << c)) out[n++] = {P_COUNTER, (uint8_t)c};
+      break;
+    case SEC_TABLE:
+      if (usesRadio() || isTable()) out[n++] = {P_TABLE, 0};
+      out[n++] = {P_TURN, 0};
+      if (!isWatch()) out[n++] = {P_SHARED, 0};
+      break;
+    case SEC_GAME:
+      out[n++] = {P_HISTORY, 0};
+      break;
+    case SEC_SETTINGS:
+      for (int g = 0; g < NUM_SG; g++)
+        if (!(g == SG_PLAYER && isWatch())) out[n++] = {P_SETTINGS, (uint8_t)g};
+      break;
   }
-  out[n++] = P_TURN;
-  if (usesRadio() || isTable()) out[n++] = P_TABLE;
-  out[n++] = P_HISTORY;
-  out[n++] = P_SETTINGS;
   return n;
 }
 
-static Page currentPage(int* countOut = nullptr) {
-  Page pages[MAX_PAGES];
-  int n = buildPages(pages);
+static bool sectionVisible(int sec) { PageRef r[MAX_SEC_PAGES]; return buildSection(sec, r) > 0; }
+
+static PageRef currentRef(int* countOut = nullptr) {
+  PageRef pages[MAX_SEC_PAGES];
+  int n = buildSection(secIdx, pages);
+  for (int k = 0; n == 0 && k < NUM_SEC; k++) {   // this section is empty in this mode: use the next
+    secIdx = (secIdx + 1) % NUM_SEC;
+    pageIdx = 0;
+    n = buildSection(secIdx, pages);
+  }
   if (pageIdx >= n) pageIdx = 0;
   if (countOut) *countOut = n;
   return pages[pageIdx];
 }
-
-static Page pageAt(int i) {
-  Page pages[MAX_PAGES];
-  int n = buildPages(pages);
-  return pages[((i % n) + n) % n];
-}
+static Page currentPage(int* countOut = nullptr) { return currentRef(countOut).pg; }
+static int  pageArg() { return currentRef().arg; }
 
 static void goToPage(int idx, bool flashTitle) {
-  int n; currentPage(&n);
+  int n; currentRef(&n);
   pageIdx = ((idx % n) + n) % n;
+  secPage[secIdx] = pageIdx;
   titleUntil = flashTitle ? millis() + TITLE_MS : 0;
   dirty = true;
+}
+
+static void goToSection(int sec) {
+  secPage[secIdx] = pageIdx;
+  secIdx = sec;
+  pageIdx = secPage[sec];
+  int n; currentRef(&n);
+  titleUntil = n > 1 ? millis() + TITLE_MS : 0;   // name the page you landed on
+  dirty = true;
+}
+
+static int nextVisibleSection(int from, int dir) {
+  for (int k = 1; k <= NUM_SEC; k++) {
+    int sct = (((from + dir * k) % NUM_SEC) + NUM_SEC) % NUM_SEC;
+    if (sectionVisible(sct)) return sct;
+  }
+  return from;
 }
 
 static bool titleShowing() { return titleUntil && (int32_t)(millis() - titleUntil) < 0; }
 
 static bool pageAllowsUndo(Page pg) {
-  return pg == P_LIFE || pg == P_CMD || pg == P_ATTACK || pg == P_POISON || pg == P_COUNTERS ||
+  return pg == P_LIFE || pg == P_CMD || pg == P_ATTACK || pg == P_POISON || pg == P_COUNTER ||
          (pg == P_TABLE && isTable());
 }
 // The tappable pill only appears where the bottom of the screen is otherwise free.
@@ -741,7 +823,7 @@ static void changeCmd(int i, int k, int d) {
 }
 
 static void changeCtr(int c, int d) {
-  int lim = c == CT_BLESS ? 1 : 999;
+  int lim = ctrMax(c);
   int b = game.ctr[c];
   game.ctr[c] = (int16_t)constrain(b + d, 0, lim);
   int a = game.ctr[c] - b;
@@ -777,7 +859,7 @@ static void undoLast() {
     for (int k = 0; k < 2; k++)
       game.cmd[i][k] = (uint8_t)constrain((int)game.cmd[i][k] - e.dCmd[i][k], 0, 99);
   for (int c = 0; c < NUM_PCTR; c++)
-    game.ctr[c] = (int16_t)constrain(game.ctr[c] - e.dCtr[c], 0, c == CT_BLESS ? 1 : 999);
+    game.ctr[c] = (int16_t)constrain(game.ctr[c] - e.dCtr[c], 0, ctrMax(c));
   for (int i = 0; i < MAX_OPP; i++) {
     game.tLife[i]   = (int16_t)constrain(game.tLife[i] - e.dTLife[i], -999, 999);
     game.tPoison[i] = (uint8_t)constrain((int)game.tPoison[i] - e.dTPoison[i], 0, 99);
@@ -806,7 +888,7 @@ static void adoptTurn(uint8_t active, uint8_t first, uint16_t round, uint16_t se
   game.round       = round;
   game.turnSeq     = seq;
   game.turnStartMs = clk;
-  game.ctr[CT_STORM] = 0;   // storm count is per turn
+  for (int c = 0; c < NUM_PCTR; c++) if (CTRS[c].flags & CF_TURN) game.ctr[c] = 0;   // storm etc. are per turn
   logLife();
   timeUpAlerted = false;
   char nm[16], msg[32];
@@ -1341,7 +1423,20 @@ static void loadAll() {
   if (prefs.getBytesLength("set") == sizeof(s)) {
     prefs.getBytes("set", &s, sizeof(s));
     if (s.ver == SETTINGS_VER) { settings = s; settings.name[NAME_LEN] = 0; }
+  } else if (prefs.getBytesLength("set") == sizeof(SettingsV4)) {   // keep settings from 0.3.x
+    SettingsV4 o;
+    prefs.getBytes("set", &o, sizeof(o));
+    if (o.ver == 4) {
+      settings.startLife = o.startLife; settings.mode = o.mode; settings.seat = o.seat;
+      settings.oppCount = o.oppCount; settings.sound = o.sound; settings.bright = o.bright;
+      settings.idle = o.idle; settings.pod = o.pod; settings.partner = o.partner;
+      settings.lifeView = o.lifeView; settings.turnLimit = o.turnLimit;
+      memcpy(settings.name, o.name, sizeof(settings.name));
+      settings.name[NAME_LEN] = 0;
+      prefs.putBytes("set", &settings, sizeof(settings));
+    }
   }
+  if (prefs.isKey("wpass")) prefs.remove("wpass");   // 0.2/0.3 saved it; we no longer keep it
   memset(&hist, 0, sizeof(hist));
   hist.ver = HIST_VER;
   HistStore h;
@@ -1370,8 +1465,33 @@ static bool settingVisible(int item) {
   }
 }
 
-static void nextSetting() {
-  do { setItem = (setItem + 1) % S_COUNT; } while (!settingVisible(setItem));
+static const uint8_t SG_ITEMS[NUM_SG][6] = {
+  {S_NAME, S_SEAT, S_PARTNER, 0xFF, 0xFF, 0xFF},
+  {S_START, S_MODE, S_POD, S_OPPS, S_TURN, 0xFF},
+  {S_VIEW, S_BG, S_BRIGHT, S_SOUND, S_IDLE, 0xFF},
+  {S_WIFI, S_UPDATE, 0xFF, 0xFF, 0xFF, 0xFF},
+};
+
+static bool itemInGroup(int g, int item) {
+  for (int i = 0; i < 6 && SG_ITEMS[g][i] != 0xFF; i++) if (SG_ITEMS[g][i] == item) return true;
+  return false;
+}
+
+// Keep setItem pointing at a visible item of the settings page on screen.
+static void ensureSetItem() {
+  int g = pageArg();
+  if (itemInGroup(g, setItem) && settingVisible(setItem)) return;
+  for (int i = 0; i < 6 && SG_ITEMS[g][i] != 0xFF; i++)
+    if (settingVisible(SG_ITEMS[g][i])) { setItem = SG_ITEMS[g][i]; return; }
+}
+
+static void nextSetting() {   // tap: next item on this settings page
+  int g = pageArg(), cnt = 0, at = 0;
+  while (cnt < 6 && SG_ITEMS[g][cnt] != 0xFF) { if (SG_ITEMS[g][cnt] == setItem) at = cnt; cnt++; }
+  for (int k = 1; k <= cnt; k++) {
+    int it = SG_ITEMS[g][(at + k) % cnt];
+    if (settingVisible(it)) { setItem = it; return; }
+  }
 }
 
 static void startNameEdit() {
@@ -1414,9 +1534,12 @@ static void applyMode(uint8_t mode) {
   settings.mode = mode;
   if (usesRadio()) startRadio(); else stopRadio();
   cmdIdx = 0; cmdK = 0; atkMask = 0; tableSel = PID_NONE;
-  int n; currentPage(&n);
-  pageIdx = n - 1;  // stay on settings
-  if (!settingVisible(setItem)) nextSetting();
+  PageRef r[MAX_SEC_PAGES];             // stay on Settings > Game, wherever it moved to
+  int n = buildSection(SEC_SETTINGS, r);
+  secIdx = SEC_SETTINGS;
+  for (int i = 0; i < n; i++) if (r[i].arg == SG_GAME) pageIdx = i;
+  secPage[SEC_SETTINGS] = pageIdx;
+  ensureSetItem();
   if (isPod()) podChangedAt = millis();  // joining: color screen opens in a moment
 }
 
@@ -1450,7 +1573,7 @@ static void adjustSetting(int d) {
     case S_SOUND:   settings.sound = d > 0 ? 1 : 0; break;
     case S_BRIGHT:
       settings.bright = (uint8_t)constrain((int)settings.bright + d * 16, 16, 255);
-      M5Dial.Display.setBrightness(settings.bright);
+      hw::setBrightness(settings.bright);
       break;
     case S_IDLE:    settings.idle = (uint8_t)constrain((int)settings.idle + s, 0, 3); break;
     case S_BG: {   // None, then each slot that holds an image
@@ -1467,7 +1590,7 @@ static void adjustSetting(int d) {
       return;
     }
     case S_WIFI:    netRequest = NET_SETUP; return;
-    case S_UPDATE:  netRequest = NET_UPDATE; return;
+    case S_UPDATE:  setupForUpdate = true; netRequest = NET_SETUP; return;   // password is typed on the page
   }
   scheduleSetSave();
   dirty = true;
@@ -1497,10 +1620,10 @@ static void handleRotate(int d) {
     }
     case P_ATTACK: atkAmt = constrain(atkAmt + d, 0, 99); dirty = true; break;
     case P_POISON: changePoison(d); break;
-    case P_COUNTERS:
-      if (ctrSel < NUM_PCTR) changeCtr(ctrSel, d);
-      else if (ctrSel == CT_MONARCH) cycleHolder(game.monarch, game.monarchSeq, d > 0 ? 1 : -1);
-      else if (ctrSel == CT_INIT) cycleHolder(game.initiative, game.initSeq, d > 0 ? 1 : -1);
+    case P_COUNTER: changeCtr(pageArg(), d); break;
+    case P_SHARED:
+      if (sharedSel == SH_MONARCH) cycleHolder(game.monarch, game.monarchSeq, d > 0 ? 1 : -1);
+      else if (sharedSel == SH_INIT) cycleHolder(game.initiative, game.initSeq, d > 0 ? 1 : -1);
       else { game.dayNight = (uint8_t)((game.dayNight + (d > 0 ? 1 : 2)) % 3); game.dnSeq++; stateChanged(); }
       break;
     case P_TABLE:
@@ -1516,7 +1639,7 @@ static void handleRotate(int d) {
       break;
     case P_SETTINGS:
       if (nameEditing) nameTurn(d);
-      else adjustSetting(d);
+      else { ensureSetItem(); adjustSetting(d); }
       break;
     default: break;
   }
@@ -1549,9 +1672,9 @@ static void handleTap(int x, int y) {
       }
       break;
     }
-    case P_COUNTERS:
-      if (y < ZONE_TOP) ctrSel = (ctrSel + NUM_CTR - 1) % NUM_CTR;
-      else if (y >= ZONE_BOTTOM - 20) ctrSel = (ctrSel + 1) % NUM_CTR;
+    case P_SHARED:
+      if (y < ZONE_TOP) sharedSel = (sharedSel + NUM_SHARED - 1) % NUM_SHARED;
+      else if (y >= ZONE_BOTTOM - 20) sharedSel = (sharedSel + 1) % NUM_SHARED;
       break;
     case P_TABLE: {
       if (!isTable()) break;
@@ -1573,7 +1696,7 @@ static void handleTap(int x, int y) {
       break;
     case P_SETTINGS:
       if (nameEditing) nameNext();
-      else nextSetting();
+      else { ensureSetItem(); nextSetting(); }
       break;
     default: break;
   }
@@ -1690,39 +1813,39 @@ static void drawStatus() {
     int i = badge(c); if (!drawUserIcon(assets::IC_MONARCH, slotX[i], slotY[i])) iconCrown(slotX[i], slotY[i] + 1, c);
   }
   if (game.initiative != PID_NONE) {
-    uint16_t c = game.initiative == 0 ? CTR_COLORS[CT_INIT] : pidColor(game.initiative);
+    uint16_t c = game.initiative == 0 ? SHARED_COLORS[SH_INIT] : pidColor(game.initiative);
     int i = badge(c); if (!drawUserIcon(assets::IC_INIT, slotX[i], slotY[i])) iconInitiative(slotX[i], slotY[i], c);
   }
   if (game.dayNight % 3) {
-    uint16_t c = CTR_COLORS[CT_DAYNIGHT];
+    uint16_t c = SHARED_COLORS[SH_DAYNIGHT];
     int i = badge(c);
     if (game.dayNight % 3 == 1) { if (!drawUserIcon(assets::IC_DAY, slotX[i], slotY[i])) iconSun(slotX[i], slotY[i], C_GOLD); }
     else if (!drawUserIcon(assets::IC_NIGHT, slotX[i], slotY[i])) iconMoon(slotX[i], slotY[i], c, C_BG);
   }
   if (game.ctr[CT_BLESS] && k < 4) {
-    uint16_t c = CTR_COLORS[CT_BLESS];
+    uint16_t c = CTRS[CT_BLESS].color;
     int i = badge(c); if (!drawUserIcon(assets::IC_BLESS, slotX[i], slotY[i])) iconCastle(slotX[i], slotY[i], c);
   }
 
   // Bottom: poison, worst commander damage, then every counter above zero
-  struct Pill { char t[8]; uint16_t c; int8_t icon; };   // icon: user icon slot replacing the letter
+  struct Pill { char t[10]; uint16_t c; int8_t icon; };   // icon: user icon slot replacing the letter
   Pill pills[NUM_PCTR + 2];
   int np = 0;
   int maxCmd = 0, n = oppCount();
   for (int i = 0; i < n; i++) maxCmd = max(maxCmd, (int)max(game.cmd[i][0], game.cmd[i][1]));
-  auto addPill = [&](char letter, int value, uint16_t c, int iconSlot) {
+  auto addPill = [&](const char* tag, int value, uint16_t c, int iconSlot) {
     bool ic = assets::icon(iconSlot) != nullptr;
-    if (ic) snprintf(pills[np].t, 8, "%d", value);
-    else    snprintf(pills[np].t, 8, "%c%d", letter, value);
+    if (ic) snprintf(pills[np].t, sizeof(pills[np].t), "%d", value);
+    else    snprintf(pills[np].t, sizeof(pills[np].t), "%s%d", tag, value);
     pills[np].c = c;
     pills[np++].icon = ic ? (int8_t)iconSlot : -1;
   };
-  if (game.poison) addPill('P', game.poison, game.poison >= 7 ? C_WARN : C_POISON, assets::IC_POISON);
-  if (maxCmd)      addPill('C', maxCmd, maxCmd >= 15 ? C_WARN : C_TEXT, assets::IC_CMD);
-  static const char CTR_LETTER[CT_BLESS] = {'E', 'X', 'T', 'F', 'G', 'S', 'R'};
-  for (int c = 0; c < CT_BLESS; c++) {
-    if (game.ctr[c] <= 0) continue;
-    addPill(CTR_LETTER[c], game.ctr[c], CTR_COLORS[c], assets::IC_ENERGY + c);
+  if (game.poison) addPill("P", game.poison, game.poison >= 7 ? C_WARN : C_POISON, assets::IC_POISON);
+  if (maxCmd)      addPill("C", maxCmd, maxCmd >= 15 ? C_WARN : C_TEXT, assets::IC_CMD);
+  for (int c = 0; c < NUM_PCTR; c++) {
+    if (game.ctr[c] <= 0 || (CTRS[c].flags & CF_FLAG)) continue;
+    int v = (CTRS[c].flags & CF_TAX) ? game.ctr[c] * 2 : game.ctr[c];
+    addPill(CTRS[c].tag, v, CTRS[c].color, CTRS[c].icon);
   }
   if (!np) return;
   canvas.setFont(&fonts::FreeSansBold9pt7b);
@@ -1861,22 +1984,38 @@ static void drawPoison() {
   txt(lethal ? "ELIMINATED" : "/ 10", CX, 194, &fonts::FreeSansBold9pt7b, lethal ? C_BAD : C_DIM);
 }
 
-static void drawCounters() {
-  int c = ctrSel;
-  uint16_t col = CTR_COLORS[c];
-  ring(col);
+static void drawCounter(int c) {
+  const CtrDef& d = CTRS[c];
+  ring(d.color);
   txt("COUNTERS", CX, 32, &fonts::FreeSansBold9pt7b, C_DIM);
-  txt(CTR_NAMES[(c + NUM_CTR - 1) % NUM_CTR], CX, 58, &fonts::FreeSans9pt7b, C_DIM);
+  drawUserIcon(d.icon, CX, 60);
+  txt(d.name, CX, 86, &fonts::FreeSansBold12pt7b, d.color);
+  char v[24];
+  int val = game.ctr[c];
+  if (d.flags & CF_FLAG) {
+    txt(val ? "Yes" : "No", CX, 134, &fonts::FreeSansBold18pt7b, val ? d.color : C_DIM);
+    return;
+  }
+  snprintf(v, sizeof(v), "%d", val);
+  txt(v, CX, 136, &fonts::Font7, val ? C_TEXT : C_DIM, 1.2f);
+  if (d.flags & CF_TAX) snprintf(v, sizeof(v), "casts  -  tax +%d", val * 2);
+  else if (d.flags & CF_TURN) snprintf(v, sizeof(v), "resets each turn");
+  else if (d.max < 99) snprintf(v, sizeof(v), "max %d", d.max);
+  else v[0] = 0;
+  if (v[0]) txt(v, CX, 190, &fonts::FreeSans9pt7b, C_DIM);
+}
+
+static void drawShared() {
+  int c = sharedSel;
+  uint16_t col = SHARED_COLORS[c];
+  ring(col);
+  txt("SHARED", CX, 32, &fonts::FreeSansBold9pt7b, C_DIM);
+  txt(SHARED_NAMES[(c + NUM_SHARED - 1) % NUM_SHARED], CX, 58, &fonts::FreeSans9pt7b, C_DIM);
   canvas.fillTriangle(CX - 6, 74, CX + 6, 74, CX, 68, C_DIM);
-  txt(CTR_NAMES[c], CX, 92, &fonts::FreeSansBold12pt7b, col);
+  txt(SHARED_NAMES[c], CX, 92, &fonts::FreeSansBold12pt7b, col);
   char v[20];
-  if (c < CT_BLESS) {
-    snprintf(v, sizeof(v), "%d", game.ctr[c]);
-    txt(v, CX, 134, &fonts::Font7, game.ctr[c] ? C_TEXT : C_DIM, 1.2f);
-  } else if (c == CT_BLESS) {
-    txt(game.ctr[c] ? "Yes" : "No", CX, 134, &fonts::FreeSansBold18pt7b, game.ctr[c] ? col : C_DIM);
-  } else if (c == CT_MONARCH || c == CT_INIT) {
-    uint8_t h = c == CT_MONARCH ? game.monarch : game.initiative;
+  if (c == SH_MONARCH || c == SH_INIT) {
+    uint8_t h = c == SH_MONARCH ? game.monarch : game.initiative;
     pidName(h, v, sizeof(v));
     txt(v, CX, 134, &fonts::FreeSansBold18pt7b, h == PID_NONE ? C_DIM : pidColor(h));
   } else {
@@ -1884,7 +2023,7 @@ static void drawCounters() {
     txt(dn[game.dayNight % 3], CX, 134, &fonts::FreeSansBold18pt7b, game.dayNight ? col : C_DIM);
   }
   canvas.fillTriangle(CX - 6, 164, CX + 6, 164, CX, 170, C_DIM);
-  txt(CTR_NAMES[(c + 1) % NUM_CTR], CX, 184, &fonts::FreeSans9pt7b, C_DIM);
+  txt(SHARED_NAMES[(c + 1) % NUM_SHARED], CX, 184, &fonts::FreeSans9pt7b, C_DIM);
 }
 
 static void drawTurn() {
@@ -1997,7 +2136,7 @@ static void drawHistory() {
   if (!r) {
     txt("HISTORY", CX, 34, &fonts::FreeSansBold9pt7b, C_DIM);
     txt("No games yet", CX, 110, &fonts::FreeSansBold12pt7b, C_TEXT);
-    txt("Hold button to end a game", CX, 140, &fonts::FreeSans9pt7b, C_DIM);
+    txt(HW_BTN_HOLD " to end a game", CX, 140, &fonts::FreeSans9pt7b, C_DIM);
     return;
   }
   char b[40];
@@ -2045,12 +2184,18 @@ static void drawSettings() {
       canvas.drawLine(x - 7, 126, x + 7, 126, i == namePos ? C_GOLD : C_TRACK);
     }
     txt("turn: letter", CX, 156, &fonts::FreeSans9pt7b, C_DIM);
-    txt("tap: next   click: done", CX, 176, &fonts::FreeSans9pt7b, C_DIM);
+    txt("tap: next   " HW_CLICK_SHORT ": done", CX, 176, &fonts::FreeSans9pt7b, C_DIM);
     return;
   }
-  txt("SETTINGS", CX, 34, &fonts::FreeSansBold9pt7b, C_DIM);
+  ensureSetItem();
+  {
+    char hd[32];
+    snprintf(hd, sizeof(hd), "SETTINGS - %s", SG_NAMES[pageArg()]);
+    for (char* q = hd; *q; q++) *q = (char)toupper((unsigned char)*q);
+    txt(hd, CX, 34, &fonts::FreeSansBold9pt7b, C_DIM);
+  }
   static const char* names[S_COUNT] = {"Start life", "Mode", "Pod code", "Your color", "Your name", "Partner",
-                                       "Opponents", "Life view", "Turn timer", "Sound", "Brightness", "Auto sleep",
+                                       "Opponents", "Life view", "Turn timer", HW_SOUND_LABEL, "Brightness", "Auto sleep",
                                        "Background", "Wi-Fi setup", "Update"};
   txt(names[setItem], CX, 82, &fonts::FreeSansBold12pt7b, C_DIM);
   char v[20];
@@ -2083,8 +2228,25 @@ static void drawSettings() {
     case S_UPDATE:  snprintf(v, sizeof(v), "v%s", FW_VERSION); vc = C_DIM; break;
   }
   txt(v, CX, 128, &fonts::FreeSansBold18pt7b, vc);
-  txt(setItem == S_NAME ? "turn: edit" : setItem == S_WIFI ? "turn: start" :
-      setItem == S_UPDATE ? "turn: check" : "turn: change", CX, 176, &fonts::FreeSans9pt7b, C_DIM);
+  char hint[32];
+  snprintf(hint, sizeof(hint), "%s", setItem == S_NAME ? "turn: edit" : setItem == S_WIFI ? "turn: start" :
+           setItem == S_UPDATE ? "turn: check" : "turn: change");
+#if !HW_HAS_BUTTON
+  if (setItem == S_UPDATE)   // the knob's supply voltage: shows whether the battery can be read
+    snprintf(hint, sizeof(hint), "turn: check   %.2fV", hw::batteryMv() / 1000.0f);
+#endif
+  txt(hint, CX, 168, &fonts::FreeSans9pt7b, C_DIM);
+  // little bar of this page's items, so you can see there's more to tap through
+  int g = pageArg(), cnt = 0, vis = 0, at = 0;
+  while (cnt < 6 && SG_ITEMS[g][cnt] != 0xFF) {
+    if (settingVisible(SG_ITEMS[g][cnt])) { if (SG_ITEMS[g][cnt] == setItem) at = vis; vis++; }
+    cnt++;
+  }
+  if (vis > 1) {
+    txt("tap: next", CX, 188, &fonts::FreeSans9pt7b, C_DIM);
+    int x0 = CX - (vis - 1) * 7;
+    for (int i = 0; i < vis; i++) canvas.fillRect(x0 + i * 14 - 4, 203, 9, 3, i == at ? C_TEXT : C_TRACK);
+  }
   txt("tap: next item", CX, 196, &fonts::FreeSans9pt7b, C_DIM);
 }
 
@@ -2145,7 +2307,7 @@ static void drawOrder() {
     txt(b, x0 + k * 22, 164, &fonts::FreeSans9pt7b, C_DIM);
   }
   for (int k = orderPos; k < total; k++) canvas.drawCircle(x0 + k * 22, 148, 7, C_TRACK);
-  txt("tap: place   click: cancel", CX, 190, &fonts::FreeSans9pt7b, C_DIM);
+  txt("tap: place   " HW_CLICK_SHORT ": cancel", CX, 190, &fonts::FreeSans9pt7b, C_DIM);
 }
 
 static void drawEndGame() {
@@ -2166,7 +2328,7 @@ static void drawEndGame() {
   canvas.fillTriangle(218, 104, 206, 94, 206, 114, C_DIM);
   txt(v, CX, 104, &fonts::FreeSansBold18pt7b, vc);
   txt("tap: confirm", CX, 146, &fonts::FreeSansBold9pt7b, C_GOOD);
-  txt("button: cancel", CX, 168, &fonts::FreeSansBold9pt7b, C_DIM);
+  txt(HW_BTN_CLICK ": cancel", CX, 168, &fonts::FreeSansBold9pt7b, C_DIM);
   if (usesRadio()) txt("starts a new game on all dials", CX, 194, &fonts::FreeSans9pt7b, C_WARN);
 }
 
@@ -2177,7 +2339,8 @@ static void drawToast() {
   txt(toastText, CX, 60, &fonts::FreeSansBold9pt7b, toastColor);
 }
 
-static void drawTitleCard(Page pg, bool picker) {
+static void drawTitleCard(PageRef r, bool picker) {
+  Page pg = r.pg;
   const char* title = "";
   const char* sub   = "";
   char sum[32] = "";
@@ -2203,8 +2366,15 @@ static void drawTitleCard(Page pg, bool picker) {
       title = "Poison"; sub = "Counters on you"; col = C_POISON;
       snprintf(sum, sizeof(sum), "%d / 10", game.poison);
       break;
-    case P_COUNTERS: {
-      title = "Counters"; sub = "Energy, treasure, monarch..."; col = C_GOLD;
+    case P_COUNTER: {
+      const CtrDef& d = CTRS[r.arg];
+      title = d.name; sub = "Counter"; col = d.color;
+      if (d.flags & CF_FLAG) snprintf(sum, sizeof(sum), "%s", game.ctr[r.arg] ? "Yes" : "No");
+      else snprintf(sum, sizeof(sum), "%d", game.ctr[r.arg]);
+      break;
+    }
+    case P_SHARED: {
+      title = "Shared"; sub = "Monarch, initiative, day/night"; col = C_GOLD;
       char nm[16];
       pidName(game.monarch, nm, sizeof(nm));
       snprintf(sum, sizeof(sum), "Monarch: %s", nm);
@@ -2228,11 +2398,14 @@ static void drawTitleCard(Page pg, bool picker) {
       title = "History"; sub = "Past games"; col = C_GOLD;
       snprintf(sum, sizeof(sum), "Wins %u of %u", (unsigned)hist.wins, (unsigned)hist.games);
       break;
-    case P_SETTINGS:
-      title = "Settings"; sub = "Mode, pod, name, timer"; col = C_DIM;
+    case P_SETTINGS: {
+      static const char* subs[NUM_SG] = {"Name, color, partner", "Life, mode, pod, timer",
+                                         "View, background, sleep", "Setup page, updates"};
+      title = SG_NAMES[r.arg]; sub = subs[r.arg]; col = C_DIM;
       snprintf(sum, sizeof(sum), "%s - %s", modeName(),
                settings.name[0] ? settings.name : SEAT_NAMES[settings.seat]);
       break;
+    }
   }
   ring(col);
   if (picker) {
@@ -2243,15 +2416,58 @@ static void drawTitleCard(Page pg, bool picker) {
   txt(title, CX, 100, &fonts::FreeSansBold18pt7b, C_TEXT);
   txt(sub, CX, 134, &fonts::FreeSans9pt7b, C_DIM);
   txt(sum, CX, 164, &fonts::FreeSansBold12pt7b, col == C_DIM ? C_TEXT : col);
-  if (picker) txt("click: open", CX, 198, &fonts::FreeSans9pt7b, C_DIM);
+  if (picker) txt(HW_PICK_OPEN, CX, 198, &fonts::FreeSans9pt7b, C_DIM);
+}
+
+// The card shown while picking a section (click, then turn)
+static void drawSectionCard(int sec) {
+  static const char* subs[NUM_SEC] = {"Life, commander, poison, attack", "Energy, treasure, tax...",
+                                      "Players, turns, monarch", "Past games", "Player, game, display, Wi-Fi"};
+  static const uint16_t cols[NUM_SEC] = {C_BAD, C_GOLD, C_HEAL, C_GOLD, C_DIM};
+  char sum[32] = "";
+  uint16_t col = sec == SEC_DAMAGE ? SEAT_COLORS[settings.seat] : cols[sec];
+  switch (sec) {
+    case SEC_DAMAGE:   snprintf(sum, sizeof(sum), "%d life", game.life); break;
+    case SEC_COUNTERS: {
+      int act = 0;
+      for (int c = 0; c < NUM_PCTR; c++) if (game.ctr[c]) act++;
+      snprintf(sum, sizeof(sum), act ? "%d in use" : "None yet", act);
+      break;
+    }
+    case SEC_TABLE:
+      if (game.round) {
+        char nm[16];
+        pidName(game.active, nm, sizeof(nm));
+        snprintf(sum, sizeof(sum), "R%u - %s", (unsigned)game.round, nm);
+      } else snprintf(sum, sizeof(sum), "Not started");
+      break;
+    case SEC_GAME:     snprintf(sum, sizeof(sum), "Wins %u of %u", (unsigned)hist.wins, (unsigned)hist.games); break;
+    case SEC_SETTINGS: snprintf(sum, sizeof(sum), "%s", modeName()); break;
+  }
+  ring(col);
+  txt("GO TO", CX, 40, &fonts::FreeSansBold9pt7b, C_DIM);
+  canvas.fillTriangle(22, 100, 34, 90, 34, 110, C_DIM);
+  canvas.fillTriangle(218, 100, 206, 90, 206, 110, C_DIM);
+  txt(SEC_NAMES[sec], CX, 100, &fonts::FreeSansBold18pt7b, C_TEXT);
+  txt(subs[sec], CX, 134, &fonts::FreeSans9pt7b, C_DIM);
+  txt(sum, CX, 164, &fonts::FreeSansBold12pt7b, col == C_DIM ? C_TEXT : col);
+  txt(HW_PICK_OPEN, CX, 198, &fonts::FreeSans9pt7b, C_DIM);
+  int vis = 0, at = 0;   // dots: one per available section
+  for (int i = 0; i < NUM_SEC; i++) if (sectionVisible(i)) { if (i == sec) at = vis; vis++; }
+  drawDots(vis, at);
 }
 
 static void draw() {
   int n;
-  Page pg = currentPage(&n);
+  PageRef ref = currentRef(&n);
+  Page pg = ref.pg;
   const uint8_t* bgImg = (pg == P_LIFE && !colorPicking && !orderOpen && !endOpen && !pickerOpen && !titleShowing())
                          ? assets::bg(bgSel) : nullptr;
+#if defined(BOARD_WAVESHARE_KNOB)
+  if (bgImg) canvas.drawBackground240(bgImg);       // stored at 240x240, scaled to the knob's screen
+#else
   if (bgImg && canvas.getBuffer()) memcpy(canvas.getBuffer(), bgImg, assets::BG_BYTES);
+#endif
   else canvas.fillSprite(C_BG);
   if (colorPicking) {
     drawColorPicker();
@@ -2260,10 +2476,9 @@ static void draw() {
   } else if (endOpen) {
     drawEndGame();
   } else if (pickerOpen) {
-    drawTitleCard(pageAt(pickerIdx), true);
-    drawDots(n, ((pickerIdx % n) + n) % n);
+    drawSectionCard(pickerIdx);
   } else if (titleShowing()) {
-    drawTitleCard(pg, false);
+    drawTitleCard(ref, false);
     drawDots(n, pageIdx);
   } else {
     switch (pg) {
@@ -2271,7 +2486,8 @@ static void draw() {
       case P_CMD:      drawCmd();      break;
       case P_ATTACK:   drawAttack();   break;
       case P_POISON:   drawPoison();   break;
-      case P_COUNTERS: drawCounters(); break;
+      case P_COUNTER:  drawCounter(ref.arg); break;
+      case P_SHARED:   drawShared();   break;
       case P_TURN:     drawTurn();     break;
       case P_TABLE:    drawTable();    break;
       case P_HISTORY:  drawHistory();  break;
@@ -2293,7 +2509,7 @@ static void draw() {
     canvas.drawRoundRect(26, 46, 188, 28, 8, C_WARN);
     txt(b, CX, 60, &fonts::FreeSansBold9pt7b, C_WARN);
   }
-  canvas.pushSprite(&M5Dial.Display, 0, 0);
+  hw::push(canvas);
 }
 
 // ======================= Wi-Fi: setup page + updates =======================
@@ -2305,17 +2521,13 @@ static DNSServer* dns        = nullptr;
 static char       apName[33] = "";
 static uint32_t   setupSeenAt = 0;
 static bool       setupLeave  = false;
+static bool       updAfterSetup  = false;   // page asked to check for an update on the way out
+static String     updPass;                  // home Wi-Fi password: in memory only, wiped after use
 static bool       setupReboot = false;
 static const uint32_t SETUP_TIMEOUT_MS = 10UL * 60UL * 1000UL;
 
 // Restart without dropping battery power: keep the power latch pin held through the reset.
-static void safeRestart() {
-  pinMode(HOLD_PIN, OUTPUT);
-  digitalWrite(HOLD_PIN, HIGH);
-  gpio_hold_en((gpio_num_t)HOLD_PIN);
-  delay(50);
-  ESP.restart();
-}
+static void safeRestart() { hw::restart(); }
 
 static String jsonStr(const String& s) {
   String o = "\"";
@@ -2342,8 +2554,9 @@ static String stateJson() {
   j += ",\"bright\":" + String(settings.bright) + ",\"sound\":" + String(settings.sound);
   j += ",\"idle\":" + String(settings.idle) + ",\"bg\":" + String((int)(assets::bg(bgSel) ? bgSel : -1));
   j += ",\"bgs\":" + String((unsigned)assets::hdr.bgMask) + ",\"nbg\":" + String(assets::numBgs);
-  j += ",\"icons\":" + String((unsigned)assets::hdr.iconMask);
+  j += ",\"icons\":" + String((unsigned long)assets::iconMaskAll());
   j += ",\"wssid\":" + jsonStr(prefs.getString("wssid", "")) + ",\"repo\":" + jsonStr(prefs.getString("repo", ""));
+  j += ",\"upd\":" + String(setupForUpdate ? 1 : 0) + ",\"hist\":" + String(hist.count);
   j += "}";
   return j;
 }
@@ -2392,17 +2605,79 @@ static String applySettings(ArgFn get) {
   settings.idle      = (uint8_t)num("idle", 0, 3, settings.idle);
   int b = num("bg", -1, assets::MAX_BGS - 1, bgSel);
   if (b == -1 || assets::bg(b)) { bgSel = (int8_t)b; prefs.putChar("bg", bgSel); }
-  M5Dial.Display.setBrightness(settings.bright);
+  hw::setBrightness(settings.bright);
   if (settings.mode != oldMode || settings.pod != oldPod) {   // new table: forget old opponents
     memset(game.oppUsed, 0, sizeof(game.oppUsed));
     memset(live, 0, sizeof(live));
     saveGame();
   }
   if (get("wssid", v)) prefs.putString("wssid", v.substring(0, 32));
-  if (get("wpass", v) && v.length()) prefs.putString("wpass", v.substring(0, 64));
+  // The Wi-Fi password is never saved; see updPass.
   saveSettings();
   dirty = true;
   return "";
+}
+
+// ---- History export (USB "HIST", Wi-Fi page /history.csv)
+static const char* resultName(const HistRec& r) {
+  return r.result == RES_WIN ? "win" : r.result == RES_DRAW ? "draw" : "reset";
+}
+static String macStr() {
+  char b[18];
+  snprintf(b, sizeof(b), "%02X:%02X:%02X:%02X:%02X:%02X", myMac[0], myMac[1], myMac[2], myMac[3], myMac[4], myMac[5]);
+  return b;
+}
+static String historyJson() {
+  String j = "{\"dial\":" + jsonStr(macStr()) + ",\"name\":" + jsonStr(settings.name) + ",\"board\":" + jsonStr(FW_BOARD);
+  j += ",\"version\":" + jsonStr(FW_VERSION) + ",\"games\":" + String(hist.games) + ",\"wins\":" + String(hist.wins);
+  j += ",\"recs\":[";
+  for (int i = 0; i < hist.count; i++) {
+    const HistRec& r = *histAt(i);
+    if (i) j += ",";
+    j += "{\"gameNo\":" + String(r.gameNo) + ",\"result\":" + jsonStr(resultName(r));
+    j += ",\"youWon\":" + String(r.youWon) + ",\"winner\":" + jsonStr(String(r.winner).substring(0, NAME_LEN));
+    j += ",\"rounds\":" + String(r.rounds) + ",\"players\":" + String(r.players) + ",\"minutes\":" + String(r.minutes);
+    j += ",\"startLife\":" + String(r.startLife) + ",\"finalLife\":" + String(r.finalLife) + ",\"life\":[";
+    for (int k = 0; k < r.nPts && k < HIST_PTS; k++) { if (k) j += ","; j += String(r.pts[k]); }
+    j += "]}";
+  }
+  return j + "]}";
+}
+static void webHistoryCsv() {
+  setupSeenAt = millis();
+  String c = "game,result,you_won,winner,rounds,players,minutes,start_life,final_life,life_over_game\r\n";
+  for (int i = hist.count - 1; i >= 0; i--) {   // oldest first reads better in a spreadsheet
+    const HistRec& r = *histAt(i);
+    c += String(r.gameNo) + "," + resultName(r) + "," + (r.youWon ? "yes" : "no") + ",";
+    String w = String(r.winner).substring(0, NAME_LEN);
+    w.replace(",", " ");
+    c += w + "," + String(r.rounds) + "," + String(r.players) + "," + String(r.minutes) + ",";
+    c += String(r.startLife) + "," + String(r.finalLife) + ",";
+    for (int k = 0; k < r.nPts && k < HIST_PTS; k++) { if (k) c += " "; c += String(r.pts[k]); }
+    c += "\r\n";
+  }
+  web->sendHeader("Content-Disposition", "attachment; filename=\"mtg-dial-history.csv\"", false);
+  web->send(200, "text/csv", c);
+}
+
+// Page's "Check for update": remember the password in memory, leave setup, then update.
+static void webUpdateNow() {
+  setupSeenAt = millis();
+  if (web->hasArg("wssid") && web->arg("wssid").length()) prefs.putString("wssid", web->arg("wssid").substring(0, 32));
+  if (web->hasArg("repo")) {
+    String err = applySettings([](const char* k, String& out) {
+      if (strcmp(k, "repo") || !web->hasArg(k)) return false;
+      out = web->arg(k);
+      return true;
+    });
+    if (err.length()) { web->send(400, "text/plain", err); return; }
+  }
+  if (!prefs.getString("wssid", "").length()) { web->send(400, "text/plain", "Enter your home Wi-Fi name"); return; }
+  if (!prefs.getString("repo", "").length()) { web->send(400, "text/plain", "Enter the GitHub repo (owner/name)"); return; }
+  updPass = web->hasArg("wpass") ? web->arg("wpass").substring(0, 64) : String("");
+  web->send(200, "text/plain", "ok");
+  updAfterSetup = true;
+  setupLeave = true;
 }
 
 static void webState() {
@@ -2446,7 +2721,7 @@ static void webUploadChunk() {
 static void drawSetupScreen() {
   canvas.fillSprite(C_BG);
   ring(C_HEAL);
-  txt("WI-FI SETUP", CX, 34, &fonts::FreeSansBold9pt7b, C_DIM);
+  txt(setupForUpdate ? "UPDATE" : "WI-FI SETUP", CX, 34, &fonts::FreeSansBold9pt7b, C_DIM);
   txt("Join this Wi-Fi:", CX, 66, &fonts::FreeSans9pt7b, C_DIM);
   txt(apName, CX, 90, &fonts::FreeSansBold9pt7b, C_TEXT);
   txt("then open", CX, 118, &fonts::FreeSans9pt7b, C_DIM);
@@ -2455,8 +2730,8 @@ static void drawSetupScreen() {
   int n = WiFi.softAPgetStationNum();
   snprintf(b, sizeof(b), n ? "%d connected" : "waiting...", n);
   txt(b, CX, 170, &fonts::FreeSans9pt7b, n ? C_GOOD : C_DIM);
-  txt("button: done", CX, 196, &fonts::FreeSans9pt7b, C_DIM);
-  canvas.pushSprite(&M5Dial.Display, 0, 0);
+  txt(HW_BTN_CLICK ": done", CX, 196, &fonts::FreeSans9pt7b, C_DIM);
+  hw::push(canvas);
 }
 
 static void startSetupMode() {
@@ -2479,6 +2754,8 @@ static void startSetupMode() {
   web->on("/", HTTP_GET, []() { setupSeenAt = millis(); web->send_P(200, "text/html", WEB_PAGE); });
   web->on("/api/state", HTTP_GET, webState);
   web->on("/api/save", HTTP_POST, webSave);
+  web->on("/history.csv", HTTP_GET, webHistoryCsv);
+  web->on("/api/update", HTTP_POST, webUpdateNow);
   web->on("/api/exit", HTTP_POST, []() { web->send(200, "text/plain", "ok"); setupLeave = true; });
   web->on("/update", HTTP_POST, webUploadDone, webUploadChunk);
   web->onNotFound([]() {   // phones probe random URLs to detect a sign-in page: send them to ours
@@ -2490,7 +2767,7 @@ static void startSetupMode() {
   setupLeave = setupReboot = false;
   setupSeenAt = millis();
   screenDimmed = sleepWarned = false;
-  M5Dial.Display.setBrightness(settings.bright);
+  hw::setBrightness(settings.bright);
   drawSetupScreen();
 }
 
@@ -2507,13 +2784,19 @@ static void leaveSetupMode() {
     ring(C_GOOD);
     txt("Installed!", CX, 110, &fonts::FreeSansBold12pt7b, C_GOOD);
     txt("Restarting...", CX, 140, &fonts::FreeSans9pt7b, C_DIM);
-    canvas.pushSprite(&M5Dial.Display, 0, 0);
+    hw::push(canvas);
     delay(1200);
     safeRestart();
   }
+  setupForUpdate = false;
+  if (updAfterSetup) {               // the page asked for an update: do it now (runUpdate takes over)
+    updAfterSetup = false;
+    netRequest = NET_UPDATE;
+    dirty = true;
+    return;
+  }
   // Back to normal, with whatever was changed on the page
-  int n; currentPage(&n);
-  pageIdx = 0; cmdIdx = 0; cmdK = 0; atkMask = 0; tableSel = PID_NONE;
+  cmdIdx = 0; cmdK = 0; atkMask = 0; tableSel = PID_NONE;
   if (usesRadio()) startRadio();
   if (isPod()) podChangedAt = millis();
   lastInput = lastActivity = millis();
@@ -2525,8 +2808,8 @@ static void setupLoop() {
   static uint32_t lastDraw = 0;
   dns->processNextRequest();
   web->handleClient();
-  if (M5Dial.BtnA.wasClicked() || M5Dial.BtnA.wasHold()) setupLeave = true;
-  if (M5Dial.Touch.getDetail().wasPressed()) setupSeenAt = millis();
+  if (hw::btnClicked() || hw::btnHeld()) setupLeave = true;
+  if (hw::touch().wasPressed()) setupSeenAt = millis();
   if (millis() - setupSeenAt > SETUP_TIMEOUT_MS) setupLeave = true;
   if (setupLeave) { delay(300); leaveSetupMode(); return; }
   if (millis() - lastDraw > 1000) { lastDraw = millis(); drawSetupScreen(); }
@@ -2534,16 +2817,26 @@ static void setupLoop() {
 }
 
 // ---- Update over home Wi-Fi
+// The Dial frees the canvas for the secure download, so these draw straight to its screen;
+// the knob keeps its canvas (PSRAM) and pushes it after each change.
+#if HW_KEEP_CANVAS
+#define UPD_GFX canvas
+static void updFlush() { hw::push(canvas); }
+#else
+#define UPD_GFX M5Dial.Display
+static void updFlush() {}
+#endif
 static void dtxt(const char* s, int y, const lgfx::IFont* f, uint16_t c) {
-  M5Dial.Display.setFont(f);
-  M5Dial.Display.setTextSize(1.0f);
-  M5Dial.Display.setTextColor(c, C_BG);
-  M5Dial.Display.setTextDatum(textdatum_t::middle_center);
-  M5Dial.Display.drawString(s, CX, y);
+  auto& d = UPD_GFX;
+  d.setFont(f);
+  d.setTextSize(1.0f);
+  d.setTextColor(c, C_BG);
+  d.setTextDatum(textdatum_t::middle_center);
+  d.drawString(s, CX, y);
 }
 
 static void updScreen(const char* title, const char* l1, const char* l2, uint16_t c) {
-  auto& d = M5Dial.Display;
+  auto& d = UPD_GFX;
   d.fillScreen(C_BG);
   d.fillCircle(CX, CY, 119, c);
   d.fillCircle(CX, CY, 111, C_BG);
@@ -2551,12 +2844,14 @@ static void updScreen(const char* title, const char* l1, const char* l2, uint16_
   dtxt(title, 96, &fonts::FreeSansBold12pt7b, c);
   if (l1) dtxt(l1, 130, &fonts::FreeSans9pt7b, C_TEXT);
   if (l2) dtxt(l2, 156, &fonts::FreeSans9pt7b, C_DIM);
+  updFlush();
 }
 
 static void updBar(int pct) {
-  auto& d = M5Dial.Display;
+  auto& d = UPD_GFX;
   d.drawRoundRect(40, 178, 160, 14, 7, C_DIM);
   d.fillRoundRect(42, 180, max(0, min(156, 156 * pct / 100)), 10, 5, C_GOOD);
+  updFlush();
 }
 
 static void parseVer(const String& v, int out[3]) {
@@ -2574,23 +2869,25 @@ static bool verNewer(const String& a, const String& b) {   // a > b ?
 
 // Waits for the button (or `ms`); returns true if the ring was turned right instead.
 static bool updWait(uint32_t ms, bool allowTurn) {
-  long base = M5Dial.Encoder.read();
+  long base = hw::encoder();
   uint32_t t0 = millis();
   while (!ms || millis() - t0 < ms) {
-    M5Dial.update();
-    if (M5Dial.BtnA.wasClicked() || M5Dial.BtnA.wasHold()) return false;
-    if (allowTurn && M5Dial.Encoder.read() - base >= ENC_DIV * ENC_DIR) return true;
-    if (allowTurn && M5Dial.Encoder.read() - base <= -ENC_DIV * ENC_DIR) return false;
+    hw::update();
+    if (hw::btnClicked() || hw::btnHeld()) return false;
+    if (allowTurn && (hw::encoder() - base) * ENC_DIR >= ENC_DIV) return true;
+    if (allowTurn && (hw::encoder() - base) * ENC_DIR <= -ENC_DIV) return false;
     delay(10);
   }
   return false;
 }
 
 static void updFinish(bool restart) {
-  WiFi.disconnect(true);
+  WiFi.disconnect(true, true);      // also drops the Wi-Fi driver's copy of the credentials
   WiFi.mode(WIFI_OFF);
   if (restart) safeRestart();
-  canvas.createSprite(M5Dial.Display.width(), M5Dial.Display.height());
+#if !HW_KEEP_CANVAS
+  canvas.createSprite(hw::W, hw::H);
+#endif
   netMode = NET_NONE;
   if (usesRadio()) startRadio();
   lastInput = lastActivity = millis();
@@ -2599,23 +2896,29 @@ static void updFinish(bool restart) {
 
 static void runUpdate() {
   netRequest = NET_NONE;
-  String ssid = prefs.getString("wssid", ""), pass = prefs.getString("wpass", ""), repo = prefs.getString("repo", "");
+  String ssid = prefs.getString("wssid", ""), repo = prefs.getString("repo", "");
+  String pass = updPass;
+  updPass = "";                     // used once, never kept
   if (!ssid.length()) { showToast("Set home Wi-Fi in Wi-Fi setup", C_WARN); return; }
   if (!repo.length()) { showToast("Set GitHub repo in Wi-Fi setup", C_WARN); return; }
   netMode = NET_UPDATE;
   saveGame();
   saveSettings();
   stopRadio();
+#if !HW_KEEP_CANVAS
   canvas.deleteSprite();          // frees ~115 KB for the secure download
-  M5Dial.Display.setBrightness(settings.bright);
+#endif
+  hw::setBrightness(settings.bright);
 
-  updScreen("Connecting", ssid.c_str(), "button: cancel", C_HEAL);
+  updScreen("Connecting", ssid.c_str(), HW_BTN_CLICK ": cancel", C_HEAL);
+  WiFi.persistent(false);           // don't let the Wi-Fi driver save the password to flash
   WiFi.mode(WIFI_STA);
   WiFi.begin(ssid.c_str(), pass.c_str());
+  pass = "";
   uint32_t t0 = millis();
   while (WiFi.status() != WL_CONNECTED && millis() - t0 < 20000) {
-    M5Dial.update();
-    if (M5Dial.BtnA.wasClicked()) { updFinish(false); return; }
+    hw::update();
+    if (hw::btnClicked()) { updFinish(false); return; }
     delay(100);
   }
   if (WiFi.status() != WL_CONNECTED) {
@@ -2681,7 +2984,8 @@ static void runUpdate() {
   }
   String l1 = String(FW_VERSION) + "  ->  " + tag;
   updScreen("Update?", l1.c_str(), "turn right: install", C_GOLD);
-  dtxt("button: cancel", 180, &fonts::FreeSans9pt7b, C_DIM);
+  dtxt(HW_BTN_CLICK ": cancel", 180, &fonts::FreeSans9pt7b, C_DIM);
+  updFlush();
   if (!updWait(0, true)) { updFinish(false); return; }
 
   updScreen("Installing", tag.c_str(), "don't unplug", C_GOLD);
@@ -2714,32 +3018,29 @@ static uint8_t dimLevel() { return (uint8_t)max(8, settings.bright * DIM_PERCENT
 static void wakeScreen() {
   screenDimmed = false;
   sleepWarned  = false;
-  M5Dial.Display.setBrightness(settings.bright);
+  hw::setBrightness(settings.bright);
   dirty = true;
 }
 
-// The Dial has no documented USB-sense pin. Dropping HOLD cuts power only on
-// battery; if we're still running afterward, USB is powering us.
-static bool vbusReported() { return M5.Power.getVBUSVoltage() > 4000; }
+// M5 Dial: dropping HOLD cuts power only on battery; if we're still running afterward,
+// USB is powering us. Waveshare knob: deep sleep until the knob turns (never returns).
+static bool vbusReported() { return hw::usbPower(); }
 
 static void tryPowerOff() {
   saveGame();
   saveSettings();
-  pinMode(HOLD_PIN, OUTPUT);
-  digitalWrite(HOLD_PIN, LOW);
-  delay(300);
-  digitalWrite(HOLD_PIN, HIGH);  // still alive: keep the battery latched
+  hw::tryPowerOff();
 }
 
 static void goToSleep() {
   stopRadio();
-  M5Dial.Display.setBrightness(0);
+  hw::setBrightness(0);
   tryPowerOff();                 // on battery we never get past this
   usbPowered = true;
   if (usesRadio()) startRadio();
   sleepWarned  = false;
   screenDimmed = true;
-  M5Dial.Display.setBrightness(dimLevel());
+  hw::setBrightness(dimLevel());
   lastActivity = millis();
   dirty = true;
 }
@@ -2747,7 +3048,7 @@ static void goToSleep() {
 static void updateIdle(uint32_t now) {
   if (!screenDimmed && !sleepWarned && now - lastInput > DIM_MS) {
     screenDimmed = true;
-    M5Dial.Display.setBrightness(dimLevel());
+    hw::setBrightness(dimLevel());
   }
   uint32_t idleMs = (uint32_t)IDLE_MINUTES[settings.idle] * 60000UL;
   if (!idleMs) { if (sleepWarned) { sleepWarned = false; dirty = true; } return; }
@@ -2764,12 +3065,12 @@ static void updateIdle(uint32_t now) {
   }
   if (!sleepWarned && idleFor + SLEEP_WARN_MS >= idleMs) {
     sleepWarned = true;
-    M5Dial.Display.setBrightness(settings.bright);
+    hw::setBrightness(settings.bright);
     beep(2000, 200);
     dirty = true;
   } else if (sleepWarned && idleFor + SLEEP_WARN_MS < idleMs) {
     sleepWarned = false;
-    M5Dial.Display.setBrightness(screenDimmed ? dimLevel() : settings.bright);
+    hw::setBrightness(screenDimmed ? dimLevel() : settings.bright);
     dirty = true;
   }
   if (idleFor >= idleMs) goToSleep();
@@ -2788,9 +3089,12 @@ static long floorDiv(long a, long b) {
 //   GET                     -> OK {settings json}
 //   SET k=v&k=v (url-encoded, same keys as the Wi-Fi page) -> OK | ERR msg
 //   IMGINFO                 -> OK icons=<mask> bgs=<mask> nbg=<n> nicons=<n> iconpx=<px>
+//                              anim=<max bytes, 0 = none> animok=<0|1> animpx=<px>
 //   PUT I|B <slot> <bytes>  -> READY, then raw bytes; backgrounds go in 1024-byte chunks,
 //                              each answered with K. Ends with OK | ERR msg
-//   DEL I|B <slot>          -> OK | ERR msg
+//   PUT A 0 <bytes>         -> startup animation (Waveshare knob), streamed like a background
+//   DEL I|B|A <slot>        -> OK | ERR msg
+//   DIAG                    -> OK bat=<mV> usb=<0|1> enc=<count> heap=<bytes> psram=<bytes>
 static const size_t USB_CHUNK = 1024;
 static char   usbLine[1536];
 static size_t usbLen = 0;
@@ -2852,21 +3156,56 @@ static void usbCommand(char* line) {
     }
     wantSend = true;
     Serial.println("OK");
+  } else if (!strcmp(line, "HIST")) {
+    Serial.print("OK ");
+    Serial.println(historyJson());
   } else if (!strcmp(line, "IMGINFO")) {
-    Serial.printf("OK icons=%u bgs=%u nbg=%d nicons=%d iconpx=%d\n", (unsigned)assets::hdr.iconMask,
-                  (unsigned)assets::hdr.bgMask, assets::numBgs, assets::NUM_ICONS, assets::ICON_PX);
+    Serial.printf("OK icons=%lu bgs=%u nbg=%d nicons=%d iconpx=%d anim=%lu animok=%d animpx=%d\n",
+                  (unsigned long)assets::iconMaskAll(), (unsigned)assets::hdr.bgMask, assets::numBgs,
+                  assets::NUM_ICONS, assets::ICON_PX, (unsigned long)assets::animMax(),
+                  assets::anim() ? 1 : 0, HW_HAS_ANIM ? 360 : 0);
+  } else if (!strcmp(line, "DIAG")) {
+    Serial.printf("OK bat=%lu usb=%d enc=%ld heap=%lu psram=%lu\n", (unsigned long)hw::batteryMv(),
+                  hw::usbPower() ? 1 : 0, hw::encoder(), (unsigned long)ESP.getFreeHeap(),
+                  (unsigned long)ESP.getFreePsram());
+  } else if (!strcmp(line, "ICONLIST")) {   // slot=name pairs, so the flasher needs no fixed list
+    Serial.print("OK 0=Monarch|1=Initiative|2=Day|3=Night|4=City's Blessing|12=Poison|13=Commander damage");
+    for (int c = 0; c < NUM_PCTR; c++)
+      if (!(CTRS[c].flags & CF_FLAG) && CTRS[c].icon >= 0 && (CTRS[c].icon < assets::ICONS_LO || assets::hiIcons))
+        Serial.printf("|%d=%s", CTRS[c].icon, CTRS[c].name);
+    Serial.println();
   } else if (!strncmp(line, "PUT ", 4) || !strncmp(line, "DEL ", 4)) {
     char kind = 0;
     int slot = -1;
     unsigned long len = 0;
     int got = sscanf(line + 4, "%c %d %lu", &kind, &slot, &len);
     bool isBg = kind == 'B';
-    if (got < 2 || (kind != 'I' && kind != 'B')) { Serial.println("ERR bad command"); return; }
+    if (got < 2 || (kind != 'I' && kind != 'B' && kind != 'A')) { Serial.println("ERR bad command"); return; }
     if (!assets::ok()) { Serial.println("ERR no image storage on this firmware"); return; }
+    if (kind == 'A') {                     // startup animation: one blob, any size that fits
+      if (!assets::animMax()) { Serial.println("ERR this device has no room for an animation"); return; }
+      if (line[0] == 'D') { Serial.println(assets::removeAnim() ? "OK" : "ERR erase failed"); return; }
+      if (got < 3 || !assets::beginAnim(len)) { Serial.println("ERR animation too big"); return; }
+      uint8_t* buf = (uint8_t*)malloc(USB_CHUNK);
+      if (!buf) { assets::endAnim(false); Serial.println("ERR out of memory"); return; }
+      Serial.println("READY");
+      uint32_t at = 0;
+      bool good = true;
+      while (good && at < len) {
+        size_t n = min((uint32_t)USB_CHUNK, (uint32_t)(len - at));
+        good = usbRead(buf, n) && assets::writeAnim(at, buf, n);
+        at += n;
+        if (good) Serial.println("K");
+      }
+      free(buf);
+      good = assets::endAnim(good);
+      Serial.println(good ? "OK" : "ERR animation didn't check out");
+      return;
+    }
     if (line[0] == 'D') { Serial.println(assets::remove(isBg, slot) ? "OK" : "ERR bad slot"); dirty = true; return; }
     if (got < 3 || len != (isBg ? assets::BG_BYTES : assets::ICON_BYTES)) { Serial.println("ERR wrong image size"); return; }
     if (!isBg) {
-      if (slot < 0 || slot >= assets::NUM_ICONS) { Serial.println("ERR bad slot"); return; }
+      if (!assets::iconSlotOk(slot)) { Serial.println("ERR bad slot"); return; }
       uint8_t* buf = (uint8_t*)malloc(assets::ICON_BYTES);
       if (!buf) { Serial.println("ERR out of memory"); return; }
       Serial.println("READY");
@@ -2910,46 +3249,110 @@ static void usbPoll() {
   }
 }
 
+// ======================= Startup =======================
+// The flasher's custom animation (Waveshare knob), else a short built-in sweep.
+// A tap or a turn skips it.
+static bool startupSkipped(long encBase) {
+  hw::update();
+  return hw::touch().wasPressed() || hw::btnClicked() || hw::encoder() != encBase;
+}
+
+static void playStartup() {
+  long encBase = hw::encoder();
+#if HW_HAS_ANIM
+  const assets::AnimHdr* a = assets::anim();
+  if (a) {
+    M5Canvas frame;
+    frame.setPsram(true);
+    frame.setColorDepth(16);
+    if (frame.createSprite(hw::PW, hw::PH)) {
+      for (int i = 0; i < a->frames; i++) {
+        uint32_t t0 = millis(), len = 0;
+        const uint8_t* jpg = assets::animFrame(a, i, len);
+        frame.fillSprite(TFT_BLACK);
+        frame.drawJpg(jpg, len, 0, 0, hw::PW, hw::PH);
+        hw::pushNative(frame);
+        if (i == 0) hw::setBrightness(settings.bright);
+        uint32_t wait = i == a->frames - 1 ? a->holdMs : a->frameMs;
+        bool skip = false;
+        while (!skip && millis() - t0 < wait) { skip = startupSkipped(encBase); delay(4); }
+        if (skip) break;
+      }
+      frame.deleteSprite();
+      return;
+    }
+  }
+#endif
+  uint16_t col = SEAT_COLORS[settings.seat];
+  for (int f = 0; f <= 16; f++) {
+    canvas.fillSprite(C_BG);
+    arcFrom12(119, 111, f / 16.0f, col);
+    if (f >= 8) {
+      txt("MTG DIAL", CX, 108, &fonts::FreeSansBold18pt7b, C_TEXT);
+      txt("v" FW_VERSION, CX, 142, &fonts::FreeSans9pt7b, C_DIM);
+    }
+    hw::push(canvas);
+    if (f == 0) hw::setBrightness(settings.bright);
+    uint32_t t0 = millis();
+    while (millis() - t0 < (f == 16 ? 500u : 25u)) {
+      if (startupSkipped(encBase)) return;
+      delay(4);
+    }
+  }
+}
+
+#if !HW_HAS_BUTTON
+// No front button on the knob: a long-press that the page doesn't already use is the
+// "hold" (end game). Pages use long-presses for undo (bottom) and +/-10 life (sides).
+static bool holdUsedHere(int x, int y) {
+  if (colorPicking || orderOpen || endOpen || nameEditing || pickerOpen || titleShowing()) return false;
+  Page pg = currentPage();
+  if (y >= ZONE_BOTTOM && pageAllowsUndo(pg)) return true;
+  if (pg == P_LIFE && y > ZONE_TOP && y < ZONE_BOTTOM && (x < 100 || x > 140)) return true;
+  return false;
+}
+#endif
+
 void setup() {
   Serial.setRxBufferSize(4096);
   Serial.begin(115200);
   Serial.setTimeout(3000);
-  pinMode(HOLD_PIN, OUTPUT);             // keep battery power latched, then release the hold
-  digitalWrite(HOLD_PIN, HIGH);          // that safeRestart() put on it
-  gpio_hold_dis((gpio_num_t)HOLD_PIN);
-  auto cfg = M5.config();
-  M5Dial.begin(cfg, true, false);  // encoder on, RFID off
-  M5Dial.BtnA.setHoldThresh(HOLD_MS);
+  hw::begin();
   rxQ = xQueueCreate(16, sizeof(RxItem));
+  hw::prepareCanvas(canvas);
   canvas.setColorDepth(16);
-  canvas.createSprite(M5Dial.Display.width(), M5Dial.Display.height());
+  canvas.createSprite(hw::W, hw::H);
   loadAll();
   assets::begin();
   bgSel = prefs.getChar("bg", -1);
-  M5Dial.Display.setBrightness(settings.bright);
+  if (esp_sleep_get_wakeup_cause() != ESP_SLEEP_WAKEUP_EXT1) playStartup();   // waking from sleep: straight in
+  hw::setBrightness(settings.bright);
   if (usesRadio()) startRadio();
   if (isPod()) podChangedAt = millis();  // rejoining: confirm your color once the pod has been heard
-  lastDet = floorDiv(M5Dial.Encoder.read(), ENC_DIV);
+  lastDet = floorDiv(hw::encoder(), ENC_DIV);
   lastInput = lastActivity = millis();
   dirty = true;
 }
 
 void loop() {
-  M5Dial.update();
+  hw::update();
   if (netRequest == NET_SETUP && netMode == NET_NONE) startSetupMode();
   if (netRequest == NET_UPDATE && netMode == NET_NONE) runUpdate();
   if (netMode == NET_SETUP) { setupLoop(); return; }
   usbPoll();
   uint32_t now = millis();
 
-  long det = floorDiv(M5Dial.Encoder.read(), ENC_DIV);
+  long det = floorDiv(hw::encoder(), ENC_DIV);
   int d = (int)(det - lastDet) * ENC_DIR;
   lastDet = det;
-  bool btnHold  = M5Dial.BtnA.wasHold();
-  bool btnClick = !btnHold && M5Dial.BtnA.wasClicked();
-  auto t = M5Dial.Touch.getDetail();
+  bool btnHold  = hw::btnHeld();
+  bool btnClick = !btnHold && hw::btnClicked();
+  auto t = hw::touch();
   bool tap   = t.wasClicked();
   bool tHold = t.wasHold();
+#if !HW_HAS_BUTTON
+  if (tHold && !holdUsedHere(t.x, t.y)) { btnHold = true; tHold = false; }
+#endif
   int  swipe = 0;
   if (t.wasFlicked()) {
     int dx = t.distanceX(), dy = t.distanceY();
@@ -2990,15 +3393,15 @@ void loop() {
     if (btnClick) finishNameEdit();
   } else if (pickerOpen) {
     if (d || swipe) {
-      int n; currentPage(&n);
-      pickerIdx = (((pickerIdx + d + swipe) % n) + n) % n;
+      int step = d ? d : swipe;
+      for (int k = 0; k < abs(step); k++) pickerIdx = nextVisibleSection(pickerIdx, step > 0 ? 1 : -1);
       pickerAt = now;
       beep(4000, 8);
       dirty = true;
     }
     if (btnClick || tap) {
       pickerOpen = false;
-      goToPage(pickerIdx, false);
+      goToSection(pickerIdx);
     } else if (now - pickerAt > PICKER_MS) {
       pickerOpen = false;
       dirty = true;
@@ -3007,7 +3410,7 @@ void loop() {
     Page pg = currentPage();
     if (btnClick) {
       pickerOpen = true;
-      pickerIdx  = pageIdx;
+      pickerIdx  = secIdx;
       pickerAt   = now;
       titleUntil = 0;
       dirty = true;

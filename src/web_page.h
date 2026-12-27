@@ -40,17 +40,23 @@ progress{width:100%;margin-top:8px;display:none}
 <label>Life view <select name="view"><option value="0">Classic</option><option value="1">Ring</option></select></label>
 <label>Life background <select name="bg"></select></label>
 <label>Brightness <input name="bright" type="range" min="16" max="255"></label>
-<label>Sound <input type="checkbox" name="sound"></label>
+<label>Sound / haptics <input type="checkbox" name="sound"></label>
 <label>Auto sleep <select name="idle"><option value="0">Off</option><option value="1">15 min</option><option value="2">30 min</option><option value="3">60 min</option></select></label>
 </fieldset>
-<fieldset><legend>Updates</legend>
+<fieldset id="updbox"><legend>Update over Wi-Fi</legend>
 <label>Home Wi-Fi name <input name="wssid" maxlength="32" autocomplete="off"></label>
-<label>Wi-Fi password <input name="wpass" type="password" maxlength="64" placeholder="(unchanged)" autocomplete="new-password"></label>
 <label>GitHub repo <input name="repo" maxlength="100" placeholder="owner/name"></label>
-<p class="hint">Used by Settings &rarr; Check for update on the Dial. The password is kept on the Dial only.</p>
+<label>Wi-Fi password <input id="wpass" type="password" maxlength="64" autocomplete="off"></label>
+<p class="hint">The password is used once for this update and never saved on the Dial.
+The Dial leaves this page, joins your Wi-Fi and shows the progress on its screen.</p>
+<button type="button" class="sec" id="updnow">Check for update</button>
 </fieldset>
 <button type="submit">Save</button>
 </form>
+<fieldset style="margin-top:14px"><legend>Game history</legend>
+<p class="hint" id="histinfo">The last 10 games, as a spreadsheet file.</p>
+<a href="/history.csv" download><button type="button" class="sec">Download history (CSV)</button></a>
+</fieldset>
 <fieldset style="margin-top:14px"><legend>Install firmware file</legend>
 <p class="hint">Pick an <b>-ota.bin</b> file from a release. The Dial restarts when it's done.</p>
 <input type="file" id="bin" accept=".bin" style="width:100%;margin:8px 0">
@@ -67,6 +73,8 @@ fetch('/api/state').then(r=>r.json()).then(s=>{
  let o='<option value="-1">None</option>';
  for(let i=0;i<s.nbg;i++)if(s.bgs&(1<<i))o+=`<option value="${i}">Background ${i+1}</option>`;
  f.bg.innerHTML=o;
+ if(s.upd){const b=document.getElementById('updbox');b.style.borderColor='#f5c846';b.scrollIntoView();document.getElementById('wpass').focus();}
+ document.getElementById('histinfo').textContent=s.hist?`${s.hist} saved game${s.hist>1?'s':''} (the Dial keeps the last 10).`:'No games saved yet.';
  document.getElementById('ver').textContent=`Firmware ${s.version} \u00b7 ${s.board} \u00b7 ${s.ap}`;
  for(const [k,v] of Object.entries(s)){const e=f.elements[k];if(!e)continue;
   if(e.type==='checkbox')e.checked=!!v;else e.value=v;}
@@ -81,5 +89,9 @@ document.getElementById('up').onclick=()=>{const file=document.getElementById('b
  pr.style.display='block';x.upload.onprogress=e=>{if(e.lengthComputable)pr.value=100*e.loaded/e.total};
  x.onload=()=>say(x.status==200?'Installed. The Dial is restarting.':'Install failed: '+x.responseText,x.status==200);
  x.onerror=()=>say('Upload failed',false);x.open('POST','/update');x.send(fd);};
+document.getElementById('updnow').onclick=()=>{const d=new URLSearchParams();
+ d.append('wssid',f.wssid.value);d.append('repo',f.repo.value);d.append('wpass',document.getElementById('wpass').value);
+ fetch('/api/update',{method:'POST',body:d}).then(r=>r.text().then(t=>say(r.ok?'Checking for updates. Watch the Dial; this page will disconnect.':t,r.ok)))
+ .catch(()=>say('Could not reach the Dial',false));};
 document.getElementById('done').onclick=()=>fetch('/api/exit',{method:'POST'}).then(()=>say('Restarting the Dial. You can leave this page.',true));
 </script></body></html>)HTML";

@@ -18,7 +18,7 @@ A small Windows program that installs MTG Dial firmware over USB: no VS Code, no
 
 Click **Connect** with the Dial plugged in and turned on (not in download mode).
 
-- **Settings**: everything from the Dial's Settings page plus home Wi-Fi and GitHub repo.
+- **Settings**: everything from the Dial's Settings page plus home Wi-Fi name and GitHub repo (the Wi-Fi password is never stored; it's typed on the Dial's page when updating).
   **Read from Dial** loads them; **Save to Dial** applies them right away.
 - **Background**: pick a slot, choose any picture, adjust **Darken** and **Zoom** while watching the
   preview, then **Send to Dial**. **Show on Life page** makes it the Life-page background (you can also
@@ -26,6 +26,12 @@ Click **Connect** with the Dial plugged in and turned on (not in download mode).
 - **Icons**: pick an icon in the list (monarch, initiative, day, night, city's blessing, each counter,
   poison, commander damage), choose a picture, **Send to Dial**. **Use built-in** puts the original back.
   Pictures are shrunk to 20x20; transparent PNGs look best.
+
+- **Startup** (Waveshare knob): choose a GIF or picture, adjust **Zoom** while the round preview plays,
+  then **Send to device**. It's fitted to 360x360 JPEG frames (8 s max, up to 20 fps, shrunk to fit the
+  knob's ~8 MB). **Remove** goes back to the built-in startup. Greyed out on the M5 Dial.
+- **History**: read the Dial's last 10 games, export them as CSV or JSON, and keep a running log on this PC
+  (one file per Dial in `%APPDATA%\MTGDialFlasher\history`) that only adds games it hasn't seen.
 
 Images survive normal firmware updates. "Erase everything first" removes them.
 

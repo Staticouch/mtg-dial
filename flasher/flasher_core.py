@@ -34,7 +34,9 @@ BOARDS = {
             "1. Unplug USB.\n"
             "2. Hold the BOOT button.\n"
             "3. Plug USB back in, then let go.\n"
-            "4. Click Flash again. Unplug and replug when it finishes."
+            "4. Click Flash again. Unplug and replug when it finishes.\n\n"
+            "No port showing up? Flip the USB-C plug over: one way connects the\n"
+            "main chip, the other way connects the knob's second chip."
         ),
     },
 }
@@ -408,8 +410,29 @@ class DialLink:
         rest = self._ok(self._reply())
         return {k: int(v) for k, v in (p.split("=") for p in rest.split())}
 
+    def history(self):
+        self._send("HIST")
+        line = self._reply(timeout=6)
+        if line.startswith("ERR"):
+            raise LinkError("This firmware can't export history yet. Update the Dial to 0.4.0 or newer.")
+        return json.loads(self._ok(line))
+
+    def iconlist(self):
+        """[(slot, name)] from the Dial; older firmware doesn't know ICONLIST, so fall back."""
+        self._send("ICONLIST")
+        line = self._reply()
+        if line.startswith("ERR"):
+            return list(enumerate(ICON_SLOTS))
+        out = []
+        for part in self._ok(line).split("|"):
+            if "=" in part:
+                k, v = part.split("=", 1)
+                if k.strip().isdigit():
+                    out.append((int(k), v.strip()))
+        return out or list(enumerate(ICON_SLOTS))
+
     def put(self, kind, slot, data, progress=None):
-        """kind 'I' (icon) or 'B' (background)."""
+        """kind 'I' (icon), 'B' (background) or 'A' (startup animation, slot 0)."""
         self._send("PUT %s %d %d" % (kind, slot, len(data)))
         line = self._reply(("READY", "ERR"))
         if line.startswith("ERR"):
@@ -427,7 +450,15 @@ class DialLink:
                     raise LinkError(ack[4:])
                 if progress:
                     progress(100.0 * min(len(data), at + chunk) / len(data))
-        self._ok(self._reply(timeout=10))
+        self._ok(self._reply(timeout=15))
+
+    def diag(self):
+        """{'bat': mV, 'usb': 0/1, 'enc': count, ...} from firmware 0.4+ (empty if older)."""
+        self._send("DIAG")
+        line = self._reply()
+        if line.startswith("ERR"):
+            return {}
+        return {k: int(v) for k, v in (p.split("=") for p in self._ok(line).split())}
 
     def delete(self, kind, slot):
         self._send("DEL %s %d" % (kind, slot))
@@ -477,3 +508,177 @@ def make_icon(path):
                 v ^= 0x0020          # nudge a real magenta off the see-through color
         out += bytes((v >> 8, v & 0xFF))
     return bytes(out), canvas
+
+
+# ---------------------------------------------------------------- startup animation
+ANIM_PX = 360
+ANIM_MAGIC = 0x4147544D          # "MTGA", matches the firmware's assets::ANIM_MAGIC
+ANIM_MAX_SECONDS = 8.0
+ANIM_MAX_FPS = 20
+ANIM_STILL_MS = 2000             # how long a single picture stays up
+
+
+def _anim_frames(path, max_seconds):
+    """[(PIL RGB image, duration_ms)] from a GIF / animated WebP / still picture."""
+    from PIL import Image, ImageOps, ImageSequence
+    img = Image.open(path)
+    out, total = [], 0
+    for fr in ImageSequence.Iterator(img):
+        dur = int(fr.info.get("duration", img.info.get("duration", 100)) or 100)
+        dur = max(20, dur)
+        rgba = fr.convert("RGBA")
+        flat = Image.new("RGB", rgba.size, (0, 0, 0))
+        flat.paste(rgba, (0, 0), rgba)
+        out.append((ImageOps.exif_transpose(flat), dur))
+        total += dur
+        if total >= max_seconds * 1000:
+            break
+    return out
+
+
+def _fit_round(img, zoom=1.0):
+    """Middle square, sized for the knob, black outside the round screen (smaller files)."""
+    from PIL import Image, ImageDraw
+    side = int(min(img.size) / max(1.0, zoom))
+    left, top = (img.width - side) // 2, (img.height - side) // 2
+    sq = img.crop((left, top, left + side, top + side)).resize((ANIM_PX, ANIM_PX), Image.LANCZOS)
+    mask = Image.new("L", sq.size, 0)
+    ImageDraw.Draw(mask).ellipse((0, 0, ANIM_PX - 1, ANIM_PX - 1), fill=255)
+    out = Image.new("RGB", sq.size, (0, 0, 0))
+    out.paste(sq, (0, 0), mask)
+    return out
+
+
+def _resample(frames, fps):
+    """Evenly timed frames at `fps` from frames with their own durations."""
+    step = 1000.0 / fps
+    total = sum(d for _, d in frames)
+    out, t, i, acc = [], 0.0, 0, frames[0][1]
+    while t < total:
+        while t >= acc and i < len(frames) - 1:
+            i += 1
+            acc += frames[i][1]
+        out.append(frames[i][0])
+        t += step
+    return out or [frames[0][0]]
+
+
+def build_animation_blob(images, frame_ms, hold_ms, quality):
+    """The firmware's format: header, frame offsets, then one baseline JPEG per frame."""
+    import struct
+    jpgs = []
+    for im in images:
+        b = io.BytesIO()
+        im.save(b, "JPEG", quality=quality, optimize=True, progressive=False)
+        jpgs.append(b.getvalue())
+    n = len(jpgs)
+    head = 20 + 4 * (n + 1)
+    offs, at = [], head
+    for j in jpgs:
+        offs.append(at)
+        at += len(j)
+    offs.append(at)
+    blob = struct.pack("<IHHHHHHI", ANIM_MAGIC, 1, n, frame_ms, hold_ms, ANIM_PX, ANIM_PX, at)
+    blob += struct.pack("<%dI" % (n + 1), *offs) + b"".join(jpgs)
+    return blob
+
+
+def make_animation(path, max_bytes, zoom=1.0, max_seconds=ANIM_MAX_SECONDS):
+    """Any GIF / picture -> (blob for the knob, [PIL frames for a preview], info dict).
+    Shrinks quality, then frame rate, until it fits in max_bytes."""
+    if max_bytes <= 0:
+        raise ValueError("This device has no room for a startup animation.")
+    src = _anim_frames(path, max_seconds)
+    if not src:
+        raise ValueError("No pictures found in that file.")
+    if len(src) == 1:
+        frames = [_fit_round(src[0][0], zoom)]
+        fps, frame_ms, hold_ms = 0, ANIM_STILL_MS, ANIM_STILL_MS
+    else:
+        avg = sum(d for _, d in src) / len(src)
+        fps = max(5, min(ANIM_MAX_FPS, int(round(1000.0 / avg))))
+        fitted = [(_fit_round(im, zoom), d) for im, d in src]
+        frames = _resample(fitted, fps)
+        frame_ms, hold_ms = int(round(1000.0 / fps)), 500
+    quality = 85
+    while True:
+        blob = build_animation_blob(frames, frame_ms, hold_ms, quality)
+        if len(blob) <= max_bytes:
+            break
+        if quality > 45:
+            quality -= 10
+        elif fps > 5 and len(frames) > 1:        # still too big: drop every other frame
+            frames = frames[::2]
+            fps = max(1, fps // 2)
+            frame_ms *= 2
+            quality = 75
+        else:
+            raise ValueError("That animation is too big for the device even at low quality. "
+                             "Try a shorter clip.")
+    seconds = (len(frames) - 1) * frame_ms / 1000.0 + hold_ms / 1000.0
+    info = {"frames": len(frames), "fps": fps, "seconds": seconds, "bytes": len(blob),
+            "quality": quality, "frame_ms": frame_ms}
+    return blob, frames, info
+
+
+# ---------------------------------------------------------------- game history log
+HIST_FIELDS = ["dial", "game", "result", "you_won", "winner", "rounds", "players", "minutes",
+               "start_life", "final_life", "life_over_game", "first_seen"]
+
+
+def _hist_key(r):
+    # the Dial only numbers games, and the number can restart, so match on the details too
+    return "|".join(str(r.get(k, "")) for k in ("dial", "game", "result", "winner", "rounds", "minutes", "final_life"))
+
+
+def history_rows(h):
+    """Dial's HIST json -> flat rows, oldest first."""
+    rows = []
+    for r in reversed(h.get("recs", [])):
+        rows.append({
+            "dial": h.get("name") or h.get("dial", ""),
+            "game": r.get("gameNo"), "result": r.get("result"), "you_won": "yes" if r.get("youWon") else "no",
+            "winner": r.get("winner", ""), "rounds": r.get("rounds"), "players": r.get("players"),
+            "minutes": r.get("minutes"), "start_life": r.get("startLife"), "final_life": r.get("finalLife"),
+            "life_over_game": " ".join(str(x) for x in r.get("life", [])),
+        })
+    return rows
+
+
+def history_log_path(h):
+    d = os.path.join(data_dir(), "history")
+    os.makedirs(d, exist_ok=True)
+    mac = re.sub(r"[^0-9A-Fa-f]", "", h.get("dial", "")) or "unknown"
+    return os.path.join(d, "dial-%s.json" % mac.upper())
+
+
+def merge_history_log(h):
+    """Adds games the PC hasn't seen to a running log for this Dial. Returns (all rows, new count)."""
+    import datetime
+    path = history_log_path(h)
+    try:
+        with open(path) as f:
+            log = json.load(f)
+    except (OSError, ValueError):
+        log = []
+    seen = {_hist_key(r) for r in log}
+    now = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
+    added = 0
+    for r in history_rows(h):
+        if _hist_key(r) not in seen:
+            r["first_seen"] = now
+            log.append(r)
+            seen.add(_hist_key(r))
+            added += 1
+    with open(path, "w") as f:
+        json.dump(log, f, indent=1)
+    return log, added
+
+
+def write_history_csv(rows, path):
+    import csv
+    with open(path, "w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=HIST_FIELDS, extrasaction="ignore")
+        w.writeheader()
+        for r in rows:
+            w.writerow(r)
