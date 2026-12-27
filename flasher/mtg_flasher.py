@@ -8,8 +8,10 @@ import webbrowser
 from tkinter import filedialog, messagebox, ttk
 
 import flasher_core as core
+import fontpack
 
 PAD = 8
+FONT_CUSTOM = 64      # font ids from here on are the user's own (same as in the firmware)
 
 
 class App(tk.Tk):
@@ -411,6 +413,7 @@ class CustomizeTab(ttk.Frame):
             ("opps", "Opponents (Solo/Table)", "spin5"),
             ("turn", "Turn timer", self.TURNS),
             ("view", "Life view", ["Classic", "Ring"]),
+            ("font", "Font", ["Classic"]),
             ("bright", "Brightness", "scale"),
             ("sound", "Sound (haptics on the knob)", "check"),
             ("idle", "Auto sleep", self.IDLES),
@@ -442,6 +445,8 @@ class CustomizeTab(ttk.Frame):
             self.widgets.append(w)
             if key == "bg":
                 self.bg_combo = w
+            elif key == "font":
+                self.font_combo = w
         ttk.Label(st, foreground="#777", wraplength=520,
                   text="Your Wi-Fi password is never saved on the Dial. You type it on the Dial's Wi-Fi page "
                        "each time you update over Wi-Fi.").grid(row=len(rows), column=0, columnspan=2, sticky="w",
@@ -513,6 +518,50 @@ class CustomizeTab(ttk.Frame):
                        "the letter in the pills on the Life page.").grid(row=4, column=0, columnspan=2, sticky="w",
                                                                           pady=(PAD, 0))
         self.icon_tree.bind("<<TreeviewSelect>>", lambda _: self._clear_icon())
+
+        # Fonts
+        ff = ttk.Frame(self.sub, padding=PAD)
+        self.sub.add(ff, text="Fonts")
+        ff.columnconfigure(1, weight=1)
+        self.font_state = ttk.Label(ff, wraplength=520)
+        self.font_state.grid(row=0, column=0, columnspan=2, sticky="w")
+        ttk.Label(ff, text="Slot").grid(row=1, column=0, sticky="w", pady=(PAD, 0))
+        self.font_slot = ttk.Combobox(ff, state="readonly", width=30)
+        self.font_slot.grid(row=1, column=1, sticky="w", padx=PAD, pady=(PAD, 0))
+        fc = ttk.Frame(ff)
+        fc.grid(row=2, column=0, columnspan=2, sticky="w", pady=PAD)
+        ttk.Button(fc, text="Choose font file...", command=self.choose_font).pack(side="left")
+        self.font_info = ttk.Label(fc, text="")
+        self.font_info.pack(side="left", padx=PAD)
+        ttk.Label(ff, text="Size").grid(row=3, column=0, sticky="w")
+        self.font_size = tk.DoubleVar(value=1.0)
+        ttk.Scale(ff, from_=0.8, to=1.1, variable=self.font_size,
+                  command=lambda _: self._schedule_font_redo()).grid(row=3, column=1, sticky="ew", padx=PAD)
+        ttk.Label(ff, text="Boldness").grid(row=4, column=0, sticky="w")
+        self.font_weight = tk.DoubleVar(value=700)
+        self.font_weight_scale = ttk.Scale(ff, from_=100, to=900, variable=self.font_weight, state="disabled",
+                                           command=lambda _: self._schedule_font_redo())
+        self.font_weight_scale.grid(row=4, column=1, sticky="ew", padx=PAD)
+        self.font_preview = tk.Canvas(ff, width=240, height=240, background="#222", highlightthickness=0)
+        self.font_preview.grid(row=5, column=0, columnspan=2, pady=PAD)
+        fb = ttk.Frame(ff)
+        fb.grid(row=6, column=0, columnspan=2)
+        self.font_widgets = []
+        for text, cmd in (("Send to device", self.send_font), ("Use this font", self.use_font),
+                          ("Remove from device", self.remove_font)):
+            w = ttk.Button(fb, text=text, command=cmd, state="disabled")
+            w.pack(side="left", padx=PAD / 2)
+            self.font_widgets.append(w)
+        self.font_bar = ttk.Progressbar(ff, maximum=100)
+        self.font_bar.grid(row=7, column=0, columnspan=2, sticky="ew", pady=(PAD, 0))
+        ttk.Label(ff, foreground="#777", wraplength=520,
+                  text="Works with TTF and OTF files. Boldness only moves for variable fonts; for others, pick the "
+                       "bold file of the family. To switch fonts later, use Settings > Display > Font on the "
+                       "device.").grid(row=8, column=0, columnspan=2, sticky="w")
+        self.font_src = None
+        self.font_blob = None
+        self.font_range = None
+        self.font_job = None
 
         # Startup animation (Waveshare knob)
         anf = ttk.Frame(self.sub, padding=PAD)
@@ -591,6 +640,8 @@ class CustomizeTab(ttk.Frame):
         anim_ok = on and self.info.get("anim", 0) > 0
         for w in getattr(self, "anim_widgets", []):
             w.configure(state="normal" if anim_ok else "disabled")
+        for w in getattr(self, "font_widgets", []):
+            w.configure(state="normal" if on and self.info.get("nfonts", 0) > 0 else "disabled")
         for w in self.widgets:
             try:
                 w.configure(state=("readonly" if isinstance(w, ttk.Combobox) else "normal") if on else "disabled")
@@ -656,6 +707,7 @@ class CustomizeTab(ttk.Frame):
                 self.app._on_board()
             self._set_enabled(True)
             self._show_state()
+            self._redo_font()          # the device decides the size and the room
         self.run("Connecting...", _open, done)
 
     def disconnect(self):
@@ -665,12 +717,21 @@ class CustomizeTab(ttk.Frame):
         self.connect_btn.configure(text="Connect")
         self._set_enabled(False)
         self._show_anim_state()
+        self._show_font_state()
         self.status.set("Disconnected.")
 
     # ---------------------------------------------------------------- settings
     def _bg_choices(self):
         n, mask = self.info.get("nbg", 0), self.info.get("bgs", 0)
         return ["None"] + ["Background %d" % (i + 1) for i in range(n) if mask & (1 << i)]
+
+    def _fonts(self):
+        """[(id, name)] the device offers; just Classic on firmware before 0.5."""
+        return [(int(i), n) for i, n in self.state.get("fonts", [])] or [(0, "Classic")]
+
+    def _font_labels(self):
+        """Names for the Settings list; the user's own say which slot they're in."""
+        return ["%s (your font %d)" % (n, i - FONT_CUSTOM + 1) if i >= FONT_CUSTOM else n for i, n in self._fonts()]
 
     def _show_state(self):
         s = self.state
@@ -692,6 +753,11 @@ class CustomizeTab(ttk.Frame):
         v["bg"].set("Background %d" % (bg + 1) if bg >= 0 else "None")
         v["wssid"].set(s.get("wssid", ""))
         v["repo"].set(s.get("repo", ""))
+        labels, ids = self._font_labels(), [i for i, _ in self._fonts()]
+        self.font_combo["values"] = labels
+        font = int(s.get("font", 0))
+        v["font"].set(labels[ids.index(font)] if font in ids else labels[0])
+        self._show_font_state()
         # image slots
         n, mask = self.info.get("nbg", 0), self.info.get("bgs", 0)
         self.bg_slot["values"] = ["Background %d  (%s)" % (i + 1, "loaded" if mask & (1 << i) else "empty")
@@ -734,6 +800,9 @@ class CustomizeTab(ttk.Frame):
             "wssid": v["wssid"].get(),
             "repo": v["repo"].get().strip(),
         }
+        labels = self._font_labels()
+        if self.state.get("fonts") and v["font"].get() in labels:
+            out["font"] = self._fonts()[labels.index(v["font"].get())][0]
         return out
 
     def save_settings(self):
@@ -886,6 +955,135 @@ class CustomizeTab(ttk.Frame):
             self._show_state()
             self.status.set("Background %d is now on the Life page." % (slot + 1))
         self.run("Saving...", fn, done)
+
+    # ---------------------------------------------------------------- fonts
+    def _show_font_state(self):
+        n, room = self.info.get("nfonts", 0), self.info.get("fontmax", 0)
+        if not self.link:
+            text = "Pick a font to preview it. Connect to send it to your device."
+        elif n <= 0:
+            text = "Your own fonts need firmware 0.5.0 or newer. Update this device first."
+        else:
+            text = "Room for %d font%s of your own, up to %d KB%s." % (
+                n, "" if n == 1 else "s", room // 1024, "" if n == 1 else " each")
+        self.font_state.configure(text=text)
+        names = dict(self._fonts())
+        at = self.font_slot.current()
+        self.font_slot["values"] = ["Font %d  (%s)" % (i + 1, names.get(FONT_CUSTOM + i, "empty")) for i in range(n)]
+        if n:
+            free = next((i for i in range(n) if FONT_CUSTOM + i not in names), 0)
+            self.font_slot.current(at if 0 <= at < n else free)
+        else:
+            self.font_slot.set("")
+
+    def choose_font(self):
+        path = filedialog.askopenfilename(title="Choose a font", filetypes=[
+            ("Fonts", "*.ttf *.otf"), ("All files", "*.*")])
+        if not path:
+            return
+        try:
+            self.font_range = fontpack.weight_range(path)
+        except ValueError as e:
+            messagebox.showerror(core.APP_NAME, str(e))
+            return
+        self.font_src = path
+        if self.font_range:
+            lo, hi = self.font_range
+            self.font_weight_scale.configure(from_=lo, to=hi, state="normal")
+            self.font_weight.set(min(max(700, lo), hi))
+        else:
+            self.font_weight_scale.configure(state="disabled")
+        self._redo_font()
+
+    def _schedule_font_redo(self):
+        if self.font_job:
+            self.after_cancel(self.font_job)
+        self.font_job = self.after(250, self._redo_font)
+
+    def _font_scale(self):
+        if self.link and self.info.get("fontscale"):
+            return self.info["fontscale"]
+        return 10 if self.app.board() == "m5dial" else 15
+
+    def _redo_font(self):
+        self.font_job = None
+        self.font_blob = None
+        self.font_preview.delete("all")
+        if not self.font_src:
+            return
+        weight = light = None
+        if self.font_range:
+            weight = int(self.font_weight.get())
+            light = max(self.font_range[0], min(weight, 500))      # small text stays readable
+        try:
+            blob = fontpack.build(self.font_src, self._font_scale(), weight=weight, light=light,
+                                  size=self.font_size.get(), max_bytes=self.info.get("fontmax") or None)
+            shown = fontpack.preview(blob)
+        except Exception as e:
+            self.font_info.configure(text="")
+            messagebox.showerror(core.APP_NAME, str(e) if isinstance(e, ValueError)
+                                 else "Couldn't use that font (%s)." % e)
+            return
+        from PIL import Image, ImageTk
+        self.font_blob = blob
+        self._previews["font"] = ImageTk.PhotoImage(shown.resize((240, 240), Image.LANCZOS))
+        self.font_preview.create_image(0, 0, anchor="nw", image=self._previews["font"])
+        self.font_info.configure(text="%s, %d KB" % (fontpack.Pack(blob).name, (len(blob) + 1023) // 1024))
+
+    def send_font(self):
+        slot = self.font_slot.current()
+        if slot < 0:
+            return
+        if self.font_job:                  # a slider just moved: use what it says now
+            self.after_cancel(self.font_job)
+            self._redo_font()
+        if not self.font_blob:
+            messagebox.showinfo(core.APP_NAME, "Choose a font file first.")
+            return
+        data = self.font_blob
+        self.font_bar["value"] = 0
+
+        def fn():
+            self.link.put("F", slot, data, progress=lambda p: self.app.q.put(
+                ("call", lambda: self.font_bar.configure(value=p))))
+            return self.link.imginfo(), self.link.get()
+
+        def done(res):
+            self.info, self.state = res
+            self._show_state()
+            self.status.set('Font %d saved. Click "Use this font" to switch to it.' % (slot + 1))
+        self.run("Sending font %d..." % (slot + 1), fn, done)
+
+    def use_font(self):
+        slot = self.font_slot.current()
+        if FONT_CUSTOM + slot not in dict(self._fonts()):
+            messagebox.showinfo(core.APP_NAME, "Send a font to that slot first.")
+            return
+
+        def fn():
+            self.link.set({"font": FONT_CUSTOM + slot})
+            return self.link.get()
+
+        def done(state):
+            self.state = state
+            self._show_state()
+            self.status.set("Now using font %d." % (slot + 1))
+        self.run("Saving...", fn, done)
+
+    def remove_font(self):
+        slot = self.font_slot.current()
+        if slot < 0:
+            return
+
+        def fn():
+            self.link.delete("F", slot)
+            return self.link.imginfo(), self.link.get()
+
+        def done(res):
+            self.info, self.state = res
+            self._show_state()
+            self.status.set("Font %d removed." % (slot + 1))
+        self.run("Removing...", fn, done)
 
     # ---------------------------------------------------------------- startup animation
     def _show_anim_state(self):

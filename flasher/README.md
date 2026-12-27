@@ -27,6 +27,8 @@ Click **Connect** with the Dial plugged in and turned on (not in download mode).
   poison, commander damage), choose a picture, **Send to Dial**. **Use built-in** puts the original back.
   Pictures are shrunk to 20x20; transparent PNGs look best.
 
+- **Fonts** (firmware 0.5 or newer): choose a TTF or OTF file, adjust **Size** and, for variable fonts,
+  **Boldness**, then **Send to device** and **Use this font**. One slot on the M5 Dial, three on the knob.
 - **Startup** (Waveshare knob): choose a GIF or picture, adjust **Zoom** while the round preview plays,
   then **Send to device**. It's fitted to 360x360 JPEG frames (8 s max, up to 20 fps, shrunk to fit the
   knob's ~8 MB). **Remove** goes back to the built-in startup. Greyed out on the M5 Dial.

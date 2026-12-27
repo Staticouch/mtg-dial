@@ -179,26 +179,39 @@ static const uint8_t* animFrame(const AnimHdr* h, int i, uint32_t& len) {
 }
 
 // Animations and fonts stream in like a background; sectors are erased as the data reaches them.
+// The first 4 bytes (the magic number) go in last, so a transfer cut short is never used.
 static uint32_t blobOff = 0, blobLen = 0;
+static uint8_t blobMagic[4];
 static bool beginBlob(uint32_t off, uint32_t len) {
   unmapAll();
   blobOff = off;
   blobLen = len;
-  return esp_partition_erase_range(part, off, 4096) == ESP_OK;   // old one is gone now
+  if (esp_partition_erase_range(part, off, 4096) == ESP_OK) return true;   // old one is gone now
+  mapAll();
+  return false;
 }
 static bool writeBlob(uint32_t at, const uint8_t* data, uint32_t n) {
   if (at + n > blobLen) return false;
   for (uint32_t sec = (at + 4095) & ~0xFFFu; sec < at + n; sec += 4096)
     if (sec && esp_partition_erase_range(part, blobOff + sec, 4096) != ESP_OK) return false;
+  if (at == 0) {
+    if (n <= 4) return false;
+    memcpy(blobMagic, data, 4);
+    return esp_partition_write(part, blobOff + 4, data + 4, n - 4) == ESP_OK;
+  }
   return esp_partition_write(part, blobOff + at, data, n) == ESP_OK;
+}
+static bool endBlob(bool complete) {
+  if (complete) complete = esp_partition_write(part, blobOff, blobMagic, 4) == ESP_OK;
+  else esp_partition_erase_range(part, blobOff, 4096);
+  mapAll();
+  return complete;
 }
 static bool beginAnim(uint32_t len) {
   return len >= sizeof(AnimHdr) && len <= animMax() && beginBlob(ANIM_OFF, len);
 }
 static bool endAnim(bool complete) {
-  if (!complete) esp_partition_erase_range(part, ANIM_OFF, 4096);
-  mapAll();
-  return complete && anim() != nullptr;
+  return endBlob(complete) && anim() != nullptr;
 }
 static bool removeAnim() {
   if (!animMax()) return false;
@@ -225,12 +238,10 @@ static const uint8_t* font(int slot, char* name = nullptr) {
   return fontpack::check(p, fontMax(), HW_FONT_SCALE, name) ? p : nullptr;
 }
 static bool beginFont(int slot, uint32_t len) {
-  return slot >= 0 && slot < fontSlots() && len <= fontMax() && beginBlob(fontAt(slot), len);
+  return slot >= 0 && slot < fontSlots() && len > 64 && len <= fontMax() && beginBlob(fontAt(slot), len);
 }
 static bool endFont(int slot, bool complete) {
-  if (!complete) esp_partition_erase_range(part, fontAt(slot), 4096);
-  mapAll();
-  return complete && font(slot) != nullptr;
+  return endBlob(complete) && font(slot) != nullptr;
 }
 static bool removeFont(int slot) {
   if (slot < 0 || slot >= fontSlots()) return false;

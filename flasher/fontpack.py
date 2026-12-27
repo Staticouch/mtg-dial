@@ -235,3 +235,19 @@ class Pack:
         if max_w and w > max_w:
             line = line.resize((max(1, line.width * max_w // w), max(1, line.height * max_w // w)), Image.LANCZOS)
         img.paste(color, (int(cx - line.width / 2), int(cy - line.height / 2)), line)
+
+
+def preview(blob):
+    """A round sample screen (RGB image at the device's size) drawn with a pack."""
+    from PIL import Image, ImageDraw
+    p = Pack(blob)
+    k = p.scale / 10.0
+    px = int(240 * k)
+    img = Image.new("RGB", (px, px), (34, 34, 34))
+    ImageDraw.Draw(img).ellipse((0, 0, px - 1, px - 1), fill=(0, 0, 0), outline=(48, 120, 255), width=int(9 * k))
+    for role, text, y, color, room in (
+            (SMALL, "LIFE", 32, (150, 150, 150), 110), (LARGE, "Player 2", 60, (48, 120, 255), 160),
+            (DIGITS, "40", 122, (255, 255, 255), 190), (MEDIUM, "Commander", 184, (245, 180, 40), 150),
+            (SMALL, "tap: next", 207, (150, 150, 150), 110)):
+        p.draw(img, role, text, 120 * k, y * k, color, int(room * k))
+    return img

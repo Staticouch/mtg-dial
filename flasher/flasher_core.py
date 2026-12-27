@@ -432,7 +432,7 @@ class DialLink:
         return out or list(enumerate(ICON_SLOTS))
 
     def put(self, kind, slot, data, progress=None):
-        """kind 'I' (icon), 'B' (background) or 'A' (startup animation, slot 0)."""
+        """kind 'I' (icon), 'B' (background), 'F' (font) or 'A' (startup animation, slot 0)."""
         self._send("PUT %s %d %d" % (kind, slot, len(data)))
         line = self._reply(("READY", "ERR"))
         if line.startswith("ERR"):

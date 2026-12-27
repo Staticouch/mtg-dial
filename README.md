@@ -108,7 +108,7 @@ Energy · Experience · Treasure · Food · Gold · Clue · Blood · Map · Powe
 **Settings**: four pages. On each, tap for the next item, turn to change it.
 - **Player**: name, color, partner commanders
 - **Game**: starting life, mode, pod code, opponents, turn timer
-- **Display**: life view, background, brightness, sound, auto sleep
+- **Display**: life view, font, background, brightness, sound, auto sleep
 - **Wi-Fi & Update**: Wi-Fi setup page, update over Wi-Fi
 
 You're shown as **ELIMINATED** at 0 life, 10 poison, or 21 damage from one commander. To start over, hold the button and pick a result (or **Just reset**).
@@ -136,10 +136,11 @@ In the flasher, open the **Customize** tab and click **Connect** (the Dial must 
 
 - **Background**: pick a slot (up to 12), choose any picture, adjust **Darken** and **Zoom** while watching the round preview, then **Send to Dial**. **Show on Life page** makes it the Life-page background. You can also switch backgrounds on the Dial (Settings → Display → Background) or on the Wi-Fi page.
 - **Icons**: replace any of the status badges (monarch, initiative, day, night, city's blessing) or counter icons (each counter, poison, commander damage) with your own picture. Counter icons show on the counter's page and replace its tag on the Life page. Pictures are shrunk to 20x20; transparent PNGs look best. **Use built-in** puts the original back.
+- **Fonts**: the device comes with Classic, Cinzel, Almendra, Medieval, Oswald, Exo 2 and Orbitron; switch under Settings → Display → Font. To add your own, choose a TTF or OTF file in the **Fonts** tab, adjust **Size** (and **Boldness** for variable fonts) while watching the round preview, **Send to device**, then **Use this font**. The M5 Dial holds one font of your own, the Waveshare knob three. Fonts are turned into pictures of each character on your PC, so a font needs at least A-Z and 0-9.
 
 - **History**: **Read history** shows the Dial's saved games; **Export CSV** (Excel, Google Sheets) or **Export JSON** saves them. With "Keep a running log" on, the flasher keeps every game it has seen in a log on your PC, so you're not limited to the Dial's last 10. The Wi-Fi setup page also has **Download history (CSV)**.
 
-Images are stored in their own part of the Dial's memory, so firmware updates keep them. Only the flasher's "Erase everything first" removes them.
+Images and your own fonts are stored in their own part of the Dial's memory, so firmware updates keep them. Only the flasher's "Erase everything first" removes them.
 
 ## Dim and auto sleep
 - **Dim:** after 2 minutes without you touching the dial, the screen drops to 15% brightness. The first turn, tap or click only wakes it. Pod events never brighten a dimmed screen.
@@ -165,6 +166,9 @@ Every build also writes `dist\mtg-dial-<board>-<version>.zip` (for the flasher) 
 
 Device differences live in `src/hw.h` (screen, knob, touch, haptics, power). `main.cpp` lays screens out in 240x240 coordinates; on the Waveshare knob `hw::Canvas` multiplies them by 1.5 and uses the next font size up, so everything is drawn at the panel's full 360x360. Custom backgrounds are still stored at 240x240 and scaled up when shown. The version comes from `custom_fw_version` in `platformio.ini`, or from the release tag on GitHub.
 
+### Fonts
+The built-in fonts are `fonts/dial.bin` and `fonts/knob.bin`, made from `fonts/src/` by `python tools/make_fonts.py` (needs Pillow) and embedded in the firmware. Only add new ones at the end of its list, because the setting stores the position. `flasher/fontpack.py` describes the format and `src/fontpack.h` draws it. The six typefaces are under the SIL Open Font License; each license is next to its font in `fonts/src/`.
+
 ### Releasing
 Publish a GitHub release with a new, higher tag (e.g. `v0.3.1`). The workflow in `.github/workflows/release.yml` builds the firmware for both devices and the flasher .exe and attaches them to the release; watch it in the **Actions** tab. Flashers and Dials pick up the update from there.
 
@@ -176,7 +180,7 @@ The flasher's source and build steps are in [`flasher/README.md`](flasher/README
 - `UNDO_GROUP_MS`, `UNDO_PILL_MS`, `HOLD_REPEAT_MS`, `TITLE_MS`, `PICKER_MS`: feel/timing.
 
 ## Not done yet / ideas
-- Waveshare: battery level if the supply reading allows it; full-resolution (360x360) backgrounds
+- Waveshare: full-resolution (360x360) backgrounds
 - Power off / on from the front (for use in a case)
 - Deck profiles (which counters, partner, background per deck)
 - Custom counters
@@ -184,6 +188,7 @@ The flasher's source and build steps are in [`flasher/README.md`](flasher/README
 - Dice and coin flips
 
 ## Changes
+- **0.5.0**: fonts. Six new typefaces besides the classic look (Settings > Display > Font), drawn smooth on both devices, plus a Fonts tab in the flasher to add your own.
 - **0.4.1**: battery meter on the Waveshare knob (Life page, and percent + voltage on Settings > Update), and auto sleep now stays off while it is on USB; Waveshare knob screen and touch turned 180 degrees; text always fits inside the ring on both devices (long names and titles drop to a smaller font); page dots follow the ring when a section has many pages; the settings page no longer draws two hints on top of each other.
 - **0.4.0**: Waveshare ESP32-S3 1.8" knob support, drawn at its full 360x360 (double-tap and long-press instead of the button, haptic clicks, deep sleep with turn-to-wake); startup animation, customizable on the knob from the flasher's new Startup tab; the flasher's Device box follows the connected device; sections (click + turn picks a section, swipe moves inside it and wraps); every counter gets its own page; new counters: Clue, Blood, Map, Powerstone, Ticket, Speed, Ring tempts you, Commander tax; Settings split into four pages; history export (flasher and Wi-Fi page) with a running log on your PC; the Wi-Fi password is no longer stored. Settings carry over; the game in progress resets once.
 - **0.3.0**: custom backgrounds and icons; settings over USB from the flasher's Customize tab; the outer ring no longer covers backgrounds.
