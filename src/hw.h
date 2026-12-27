@@ -90,8 +90,8 @@ static bool lcdBegin() {
   bus.flags = SPICOMMON_BUSFLAG_MASTER | SPICOMMON_BUSFLAG_QUAD;
   if (spi_bus_initialize(SPI2_HOST, &bus, SPI_DMA_CH_AUTO) != ESP_OK) return false;
   esp_lcd_panel_io_spi_config_t io = {};
-  io.cs_gpio_num = PIN_LCD_CS;
-  io.dc_gpio_num = -1;
+  io.cs_gpio_num = (gpio_num_t)PIN_LCD_CS;
+  io.dc_gpio_num = GPIO_NUM_NC;
   io.spi_mode = 0;
   io.pclk_hz = 40 * 1000 * 1000;
   io.trans_queue_depth = 4;
@@ -231,11 +231,11 @@ static void IRAM_ATTR encPoll(void*) {
   static uint8_t lastA = 1, lastB = 1, debA = 0, debB = 0;
   uint8_t a = gpio_get_level((gpio_num_t)PIN_ENC_A), b = gpio_get_level((gpio_num_t)PIN_ENC_B);
   if (a == 0) { if (a != lastA) debA = 0; else debA++; }
-  else if (a != lastA && ++debA >= 2) { debA = 0; encCount++; }
+  else if (a != lastA && ++debA >= 2) { debA = 0; encCount = encCount + 1; }
   else debA = 0;
   lastA = a;
   if (b == 0) { if (b != lastB) debB = 0; else debB++; }
-  else if (b != lastB && ++debB >= 2) { debB = 0; encCount--; }
+  else if (b != lastB && ++debB >= 2) { debB = 0; encCount = encCount - 1; }
   else debB = 0;
   lastB = b;
 }
