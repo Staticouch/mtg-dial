@@ -1300,7 +1300,7 @@ static void handleState(const uint8_t* mac, const Packet& p) {
   // Two dials on one color: the one with the lower address picks again
   if (isPod() && !colorPicking && seat == settings.seat && memcmp(mac, myMac, 6) > 0) {
     openColorPicker();
-    showToast("Color taken, pick again", C_WARN);
+    showToast("Taken, pick again", C_WARN);
   }
   if (game.host == PID_NONE && memcmp(p.host, ZERO_MAC, 6) != 0) game.host = macToPid(p.host);
   if (newer(p.orderSeq, game.orderSeq, mac)) {
@@ -1705,13 +1705,55 @@ static void handleTap(int x, int y) {
 // ======================= Drawing =======================
 static const int CX = 120, CY = 120;
 
+// Text must stay inside the ring, and the screen is round: there is much less room near
+// the top and bottom. fitText() picks the largest font up to `f` that fits at that height
+// (and within maxW), and shrinks the smallest one if even that is too wide.
+static const lgfx::IFont* smallerFont(const lgfx::IFont* f) {
+  if (f == &fonts::FreeSansBold18pt7b) return &fonts::FreeSansBold12pt7b;
+  if (f == &fonts::FreeSansBold12pt7b) return &fonts::FreeSansBold9pt7b;
+  return nullptr;
+}
+static int textRoom(int x, int y, const lgfx::IFont* f) {
+  const int r = 109;   // just inside the ring
+  int half = f == &fonts::FreeSansBold18pt7b ? 14 : f == &fonts::FreeSansBold12pt7b ? 10 : 7;
+  int dy = abs(y - CY) + half;
+  if (dy >= r) return 0;
+  return 2 * ((int)sqrtf((float)(r * r - dy * dy)) - abs(x - CX));
+}
+template <class G>
+static void fitText(G& g, const char* s, int x, int y, const lgfx::IFont* f, float size = 1.0f, int maxW = 240) {
+  g.setFont(f);
+  g.setTextSize(size);
+  if (f == &fonts::Font7) return;   // big digits: placed by hand
+  int w = g.textWidth(s), room = min(maxW, textRoom(x, y, f));
+  while (w > room) {
+    const lgfx::IFont* sm = smallerFont(f);
+    if (!sm) {
+      if (room > 0) g.setTextSize(size * room / w);
+      return;
+    }
+    f = sm;
+    g.setFont(f);
+    w = g.textWidth(s);
+    room = min(maxW, textRoom(x, y, f));
+  }
+}
+
 static void txt(const char* s, int x, int y, const lgfx::IFont* f, uint16_t c,
-                float size = 1.0f, textdatum_t datum = textdatum_t::middle_center) {
-  canvas.setFont(f);
-  canvas.setTextSize(size);
+                float size = 1.0f, textdatum_t datum = textdatum_t::middle_center, int maxW = 240) {
+  if (datum == textdatum_t::middle_center) {
+    fitText(canvas, s, x, y, f, size, maxW);
+  } else {
+    canvas.setFont(f);
+    canvas.setTextSize(size);
+  }
   canvas.setTextColor(c);
   canvas.setTextDatum(datum);
   canvas.drawString(s, x, y);
+}
+// Same, for a line with an arrow on each side
+static void txtArrows(const char* s, int y, const lgfx::IFont* f, uint16_t c) {
+  txt(s, CX, y, f, c, 1.0f, textdatum_t::middle_center, 164);
 }
 
 static void ring(uint16_t c) {
@@ -1739,11 +1781,20 @@ static void drawDelta(Page pg, int y, bool positiveIsGood) {
 }
 
 static void drawDots(int n, int active) {
-  int spacing = n > 6 ? 9 : 12;
-  int x0 = CX - (n - 1) * spacing / 2;
+  if (n > 6) {   // too many for a straight row: follow the inside of the ring
+    const float step = 0.08f;   // radians
+    for (int i = 0; i < n; i++) {
+      float a = (i - (n - 1) / 2.0f) * step;
+      int x = CX + (int)lroundf(103.0f * sinf(a)), y = CY + (int)lroundf(103.0f * cosf(a));
+      if (i == active) canvas.fillCircle(x, y, 3, C_TEXT);
+      else canvas.drawCircle(x, y, 2, C_DIM);
+    }
+    return;
+  }
+  int x0 = CX - (n - 1) * 6;
   for (int i = 0; i < n; i++) {
-    if (i == active) canvas.fillCircle(x0 + i * spacing, 222, n > 6 ? 3 : 4, C_TEXT);
-    else canvas.drawCircle(x0 + i * spacing, 222, n > 6 ? 2 : 3, C_DIM);
+    if (i == active) canvas.fillCircle(x0 + i * 12, 222, 4, C_TEXT);
+    else canvas.drawCircle(x0 + i * 12, 222, 3, C_DIM);
   }
 }
 
@@ -1934,7 +1985,7 @@ static void drawCmd() {
   char foot[24];
   snprintf(foot, sizeof(foot), "Life %d", game.life);
   txt(foot, CX, 172, &fonts::FreeSansBold9pt7b, isDead() ? C_BAD : C_DIM);
-  txt(partner ? "tap name: other cmdr" : (n > 1 ? "tap: next" : ""), CX, 196, &fonts::FreeSans9pt7b, C_DIM);
+  txt(partner ? "tap name: swap" : (n > 1 ? "tap: next" : ""), CX, 196, &fonts::FreeSans9pt7b, C_DIM);
 }
 
 static void drawAttack() {
@@ -1967,7 +2018,7 @@ static void drawAttack() {
   char b[8];
   snprintf(b, sizeof(b), "%d", atkAmt);
   txt(b, CX, 122, &fonts::Font7, atkAmt ? atkColor() : C_DIM, 1.5f);
-  txt(atkAmt ? (atkMask ? "tap: send" : "tap a target") : "turn: amount", CX, 162, &fonts::FreeSans9pt7b, C_DIM);
+  txt(atkAmt ? (atkMask ? "tap: send" : "tap a target") : "turn: amount", CX, 170, &fonts::FreeSans9pt7b, C_DIM);
   txt(atkLabel(), 84, 194, &fonts::FreeSansBold9pt7b, atkColor());
   if (atkType != AT_HEAL)
     txt(atkLifelink ? "LL on" : "LL off", 158, 194, &fonts::FreeSansBold9pt7b, atkLifelink ? C_GOOD : C_DIM);
@@ -2032,7 +2083,7 @@ static void drawTurn() {
     int n = participants(ps, true);
     uint8_t pid = n ? ps[spinShow % n] : PID_NONE;
     ring(pidColor(pid));
-    txt("PICKING FIRST", CX, 34, &fonts::FreeSansBold9pt7b, C_DIM);
+    txt("WHO'S FIRST?", CX, 34, &fonts::FreeSansBold9pt7b, C_DIM);
     char nm[16];
     pidName(pid, nm, sizeof(nm));
     txt(nm, CX, 118, &fonts::FreeSansBold18pt7b, pidColor(pid));
@@ -2140,7 +2191,7 @@ static void drawHistory() {
     return;
   }
   char b[40];
-  snprintf(b, sizeof(b), "GAME %u  (%d/%d)", (unsigned)r->gameNo, histSel + 1, hist.count);
+  snprintf(b, sizeof(b), "GAME %u (%d/%d)", (unsigned)r->gameNo, histSel + 1, hist.count);
   txt(b, CX, 34, &fonts::FreeSansBold9pt7b, C_DIM);
   if (r->result == RES_WIN) {
     txt(r->winner, CX, 62, &fonts::FreeSansBold12pt7b, r->youWon ? C_GOLD : C_TEXT);
@@ -2148,7 +2199,7 @@ static void drawHistory() {
   } else {
     txt("Draw", CX, 70, &fonts::FreeSansBold12pt7b, C_TEXT);
   }
-  snprintf(b, sizeof(b), "%u rounds - %u min - %u players", (unsigned)r->rounds, (unsigned)r->minutes, (unsigned)r->players);
+  snprintf(b, sizeof(b), "%u rounds, %u min, %up", (unsigned)r->rounds, (unsigned)r->minutes, (unsigned)r->players);
   txt(b, CX, 104, &fonts::FreeSans9pt7b, C_DIM);
   // Your life over the game
   const int x0 = 52, x1 = 188, yTop = 120, yBot = 170;
@@ -2188,12 +2239,8 @@ static void drawSettings() {
     return;
   }
   ensureSetItem();
-  {
-    char hd[32];
-    snprintf(hd, sizeof(hd), "SETTINGS - %s", SG_NAMES[pageArg()]);
-    for (char* q = hd; *q; q++) *q = (char)toupper((unsigned char)*q);
-    txt(hd, CX, 34, &fonts::FreeSansBold9pt7b, C_DIM);
-  }
+  txt("SETTINGS", CX, 34, &fonts::FreeSansBold9pt7b, C_DIM);
+  txt(SG_NAMES[pageArg()], CX, 54, &fonts::FreeSans9pt7b, C_DIM);
   static const char* names[S_COUNT] = {"Start life", "Mode", "Pod code", "Your color", "Your name", "Partner",
                                        "Opponents", "Life view", "Turn timer", HW_SOUND_LABEL, "Brightness", "Auto sleep",
                                        "Background", "Wi-Fi setup", "Update"};
@@ -2247,7 +2294,6 @@ static void drawSettings() {
     int x0 = CX - (vis - 1) * 7;
     for (int i = 0; i < vis; i++) canvas.fillRect(x0 + i * 14 - 4, 203, 9, 3, i == at ? C_TEXT : C_TRACK);
   }
-  txt("tap: next item", CX, 196, &fonts::FreeSans9pt7b, C_DIM);
 }
 
 static void drawColorPicker() {
@@ -2266,7 +2312,7 @@ static void drawColorPicker() {
   }
   canvas.fillTriangle(22, 108, 34, 98, 34, 118, C_DIM);
   canvas.fillTriangle(218, 108, 206, 98, 206, 118, C_DIM);
-  txt(SEAT_NAMES[colorSel], CX, 108, &fonts::FreeSansBold18pt7b, col);
+  txtArrows(SEAT_NAMES[colorSel], 108, &fonts::FreeSansBold18pt7b, col);
   // all six: free ones solid, taken ones crossed out
   for (int s = 0; s < NUM_SEATS; s++) {
     int x = CX - 5 * 13 + s * 26, y = 150;
@@ -2296,7 +2342,7 @@ static void drawOrder() {
     pidName(pidForSeat(cand), nm, sizeof(nm));
     canvas.fillTriangle(22, 106, 34, 96, 34, 116, C_DIM);
     canvas.fillTriangle(218, 106, 206, 96, 206, 116, C_DIM);
-    txt(nm, CX, 106, &fonts::FreeSansBold18pt7b, SEAT_COLORS[cand]);
+    txtArrows(nm, 106, &fonts::FreeSansBold18pt7b, SEAT_COLORS[cand]);
   }
   // placed so far, then the rest
   int total = orderPos + m;
@@ -2307,7 +2353,8 @@ static void drawOrder() {
     txt(b, x0 + k * 22, 164, &fonts::FreeSans9pt7b, C_DIM);
   }
   for (int k = orderPos; k < total; k++) canvas.drawCircle(x0 + k * 22, 148, 7, C_TRACK);
-  txt("tap: place   " HW_CLICK_SHORT ": cancel", CX, 190, &fonts::FreeSans9pt7b, C_DIM);
+  txt("tap: place", CX, 183, &fonts::FreeSansBold9pt7b, C_GOOD);
+  txt(HW_CLICK_SHORT ": cancel", CX, 201, &fonts::FreeSans9pt7b, C_DIM);
 }
 
 static void drawEndGame() {
@@ -2326,17 +2373,17 @@ static void drawEndGame() {
   txt(label, CX, 72, &fonts::FreeSans9pt7b, C_DIM);
   canvas.fillTriangle(22, 104, 34, 94, 34, 114, C_DIM);
   canvas.fillTriangle(218, 104, 206, 94, 206, 114, C_DIM);
-  txt(v, CX, 104, &fonts::FreeSansBold18pt7b, vc);
+  txtArrows(v, 104, &fonts::FreeSansBold18pt7b, vc);
   txt("tap: confirm", CX, 146, &fonts::FreeSansBold9pt7b, C_GOOD);
   txt(HW_BTN_CLICK ": cancel", CX, 168, &fonts::FreeSansBold9pt7b, C_DIM);
-  if (usesRadio()) txt("starts a new game on all dials", CX, 194, &fonts::FreeSans9pt7b, C_WARN);
+  if (usesRadio()) txt("resets every dial", CX, 194, &fonts::FreeSans9pt7b, C_WARN);
 }
 
 static void drawToast() {
   if (!toastUntil || (int32_t)(millis() - toastUntil) >= 0) return;
   canvas.fillRoundRect(26, 46, 188, 28, 8, C_BG);
   canvas.drawRoundRect(26, 46, 188, 28, 8, toastColor);
-  txt(toastText, CX, 60, &fonts::FreeSansBold9pt7b, toastColor);
+  txt(toastText, CX, 60, &fonts::FreeSansBold9pt7b, toastColor, 1.0f, textdatum_t::middle_center, 172);
 }
 
 static void drawTitleCard(PageRef r, bool picker) {
@@ -2352,7 +2399,7 @@ static void drawTitleCard(PageRef r, bool picker) {
       snprintf(sum, sizeof(sum), "%d life", game.life);
       break;
     case P_CMD: {
-      title = "Commander"; sub = "Damage from each commander"; col = C_WARN;
+      title = "Commander"; sub = "Damage by commander"; col = C_WARN;
       int mx = 0;
       for (int i = 0; i < n; i++) mx = max(mx, (int)max(game.cmd[i][0], game.cmd[i][1]));
       snprintf(sum, sizeof(sum), "Highest: %d", mx);
@@ -2374,7 +2421,7 @@ static void drawTitleCard(PageRef r, bool picker) {
       break;
     }
     case P_SHARED: {
-      title = "Shared"; sub = "Monarch, initiative, day/night"; col = C_GOLD;
+      title = "Shared"; sub = "Monarch, day / night"; col = C_GOLD;
       char nm[16];
       pidName(game.monarch, nm, sizeof(nm));
       snprintf(sum, sizeof(sum), "Monarch: %s", nm);
@@ -2421,8 +2468,8 @@ static void drawTitleCard(PageRef r, bool picker) {
 
 // The card shown while picking a section (click, then turn)
 static void drawSectionCard(int sec) {
-  static const char* subs[NUM_SEC] = {"Life, commander, poison, attack", "Energy, treasure, tax...",
-                                      "Players, turns, monarch", "Past games", "Player, game, display, Wi-Fi"};
+  static const char* subs[NUM_SEC] = {"Life, commander, poison", "Energy, treasure, tax...",
+                                      "Players, turns, monarch", "Past games", "Player, display, Wi-Fi"};
   static const uint16_t cols[NUM_SEC] = {C_BAD, C_GOLD, C_HEAL, C_GOLD, C_DIM};
   char sum[32] = "";
   uint16_t col = sec == SEC_DAMAGE ? SEAT_COLORS[settings.seat] : cols[sec];
@@ -2448,7 +2495,7 @@ static void drawSectionCard(int sec) {
   txt("GO TO", CX, 40, &fonts::FreeSansBold9pt7b, C_DIM);
   canvas.fillTriangle(22, 100, 34, 90, 34, 110, C_DIM);
   canvas.fillTriangle(218, 100, 206, 90, 206, 110, C_DIM);
-  txt(SEC_NAMES[sec], CX, 100, &fonts::FreeSansBold18pt7b, C_TEXT);
+  txtArrows(SEC_NAMES[sec], 100, &fonts::FreeSansBold18pt7b, C_TEXT);
   txt(subs[sec], CX, 134, &fonts::FreeSans9pt7b, C_DIM);
   txt(sum, CX, 164, &fonts::FreeSansBold12pt7b, col == C_DIM ? C_TEXT : col);
   txt(HW_PICK_OPEN, CX, 198, &fonts::FreeSans9pt7b, C_DIM);
@@ -2828,8 +2875,7 @@ static void updFlush() {}
 #endif
 static void dtxt(const char* s, int y, const lgfx::IFont* f, uint16_t c) {
   auto& d = UPD_GFX;
-  d.setFont(f);
-  d.setTextSize(1.0f);
+  fitText(d, s, CX, y, f);
   d.setTextColor(c, C_BG);
   d.setTextDatum(textdatum_t::middle_center);
   d.drawString(s, CX, y);
@@ -2899,8 +2945,8 @@ static void runUpdate() {
   String ssid = prefs.getString("wssid", ""), repo = prefs.getString("repo", "");
   String pass = updPass;
   updPass = "";                     // used once, never kept
-  if (!ssid.length()) { showToast("Set home Wi-Fi in Wi-Fi setup", C_WARN); return; }
-  if (!repo.length()) { showToast("Set GitHub repo in Wi-Fi setup", C_WARN); return; }
+  if (!ssid.length()) { showToast("Set home Wi-Fi first", C_WARN); return; }
+  if (!repo.length()) { showToast("Set GitHub repo first", C_WARN); return; }
   netMode = NET_UPDATE;
   saveGame();
   saveSettings();
@@ -3484,6 +3530,9 @@ void loop() {
   if (now - lastPeriodic > 1000) {
     lastPeriodic = now;
     if (usesRadio() || sleepWarned || colorPicking || currentPage() == P_TURN) dirty = true;
+#if !HW_HAS_BUTTON
+    if (currentPage() == P_SETTINGS && setItem == S_UPDATE) dirty = true;   // live voltage
+#endif
   }
   updateIdle(now);
 

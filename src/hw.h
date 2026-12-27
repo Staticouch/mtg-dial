@@ -46,6 +46,7 @@ namespace hw {
 static const int W = 240, H = 240;          // what main.cpp draws
 static const int PW = 360, PH = 360;        // the panel
 static const int ENC_DIV = 1, ENC_DIR = 1;
+static const bool ROTATE_180 = true;        // screen and touch: which way up the knob sits
 
 // ---- pins (from Waveshare's schematic)
 static const int PIN_LCD_CS = 14, PIN_LCD_CLK = 13, PIN_LCD_D0 = 15, PIN_LCD_D1 = 16,
@@ -108,14 +109,15 @@ static bool lcdBegin() {
   delay(10);
   digitalWrite(PIN_LCD_RST, HIGH);
   delay(150);
-  const uint8_t madctl = 0x00, colmod = 0x55;    // RGB order, 16 bits per pixel
-  lcdParam(0x36, &madctl, 1);
+  const uint8_t colmod = 0x55;                   // 16 bits per pixel
   lcdParam(0x3A, &colmod, 1);
   for (int i = 0; i < wslcd::NUM_INIT_CMDS; i++) {
     const auto& c = wslcd::INIT_CMDS[i];
     lcdParam(c.cmd, c.len ? c.data : nullptr, c.len);
     if (c.delayMs) delay(c.delayMs);
   }
+  const uint8_t madctl = ROTATE_180 ? 0xC0 : 0x00;   // RGB order; mirror rows and columns
+  lcdParam(0x36, &madctl, 1);                        // after the table, which ends by resetting it
   // Blank the panel before the backlight comes on.
   memset(strip[0], 0, PW * STRIP * 2);
   for (int y = 0; y < PH; y += STRIP) lcdSendStrip(y, strip[0]);
@@ -276,6 +278,7 @@ static bool touchRead(int& x, int& y) {
   if (!i2cRead(TP_ADDR, 0x00, d, 7)) return false;   // asleep or no finger
   if (!(d[2] & 0x0F)) return false;
   int rx = ((d[3] & 0x0F) << 8) | d[4], ry = ((d[5] & 0x0F) << 8) | d[6];
+  if (ROTATE_180) { rx = PW - 1 - rx; ry = PH - 1 - ry; }
   x = constrain(rx * W / PW, 0, W - 1);
   y = constrain(ry * H / PH, 0, H - 1);
   return true;
